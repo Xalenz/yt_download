@@ -79,6 +79,11 @@ impl Settings {
         }
     }
 
+    pub fn show_folders(&self, ui: &AppWindow) {
+        ui.set_audio_folder(self.folder.to_string_lossy().as_ref().into());
+        ui.set_video_folder(self.video_folder.to_string_lossy().as_ref().into());
+    }
+
     pub fn show_mode(&self, ui: &AppWindow) {
         ui.set_video_mode(self.video_mode);
         ui.set_container_index(

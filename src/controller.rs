@@ -67,6 +67,7 @@ pub fn run() -> Result<()> {
     }
     ui.set_english(settings.english);
     settings.show_mode(&ui);
+    settings.show_folders(&ui);
     if let Some(warning) = warning {
         ui.set_summary(warning.into());
     }
@@ -178,6 +179,7 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
                     return;
                 }
                 controller.settings.set_folder(video, path.clone());
+                controller.settings.show_folders(&ui);
                 controller.save_settings(&ui);
                 if let Some(id) = retry {
                     controller.retry(&ui, id, Some(path));
@@ -1069,11 +1071,15 @@ mod tests {
     #[test]
     fn layout_at_windows_scales() -> Result<()> {
         use slint::platform::{
-            Platform, WindowAdapter, WindowEvent,
+            Clipboard, Key, Platform, WindowAdapter, WindowEvent,
             software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
         };
         struct Backend(Rc<MinimalSoftwareWindow>);
         impl Platform for Backend {
+            fn clipboard_text(&self, _: Clipboard) -> Option<String> {
+                Some("https://example.org/".into())
+            }
+
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
                 Ok(self.0.clone())
             }
@@ -1158,20 +1164,12 @@ mod tests {
                     for (w, h) in [(720., 460.), (860., 520.)] {
                         window.set_size(slint::LogicalSize::new(w, h));
                         let pixels = window.take_snapshot()?;
-                        // The playlist prompt shares vertical space with the queue.
-                        let visible_rows = if w == 720. || state == "playlist" {
-                            3
-                        } else if error {
-                            5
-                        } else {
-                            6
-                        };
-                        let required =
-                            42. * visible_rows as f32 + if error { 80. - 42. } else { 0. };
+                        let height = ui.get_queue_viewport_height();
+                        let rows = ((height - if error { 38. } else { 0. }) / 42.).floor() as i32;
+                        let expected = if w == 720. { 3..=3 } else { 4..=5 };
                         assert!(
-                            ui.get_queue_viewport_height() >= required,
-                            "{state}, english={english}, {w}x{h} @ {scale_factor}: queue {} < {required}",
-                            ui.get_queue_viewport_height()
+                            expected.contains(&rows),
+                            "{state}, english={english}, {w}x{h} @ {scale_factor}: {rows} rows in {height}px"
                         );
                         assert_eq!(pixels.width(), (w * scale_factor) as u32);
                         assert_eq!(pixels.height(), (h * scale_factor) as u32);
@@ -1187,6 +1185,47 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
+        window.set_size(slint::LogicalSize::new(860., 520.));
+        ui.set_english(false);
+        ui.set_audio_folder(r"D:\Музыка".into());
+        ui.set_video_folder(r"D:\Видео".into());
+        ui.set_version(env!("CARGO_PKG_VERSION").into());
+        window.take_snapshot()?;
+        let click = |x, y| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = slint::platform::PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        click(230., 68.);
+        for key in ["м", "М", "v"] {
+            ui.set_links("".into());
+            window.dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Control.into(),
+            });
+            window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            window.dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Control.into(),
+            });
+            assert_eq!(ui.get_links(), "https://example.org/", "Ctrl+{key}");
+        }
+        if let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS") {
+            for (name, x, y) in [
+                ("settings", 40., 16.),
+                ("folders", 50., 82.),
+                ("close", 600., 300.),
+                ("about", 265., 16.),
+            ] {
+                click(x, y);
+                let pixels = window.take_snapshot()?;
+                std::fs::write(
+                    PathBuf::from(&output).join(format!("{name}.rgba")),
+                    pixels.as_bytes(),
+                )?;
             }
         }
         ui.hide()?;

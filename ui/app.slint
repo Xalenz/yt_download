@@ -11,6 +11,7 @@ component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     in property <bool> navigation;
+    in property <bool> menu-item;
     in property <bool> selected;
     callback clicked();
     min-height: 36px;
@@ -31,8 +32,8 @@ component ActionButton inherits Rectangle {
         width: root.width - self.x;
         height: root.height;
         text: root.label;
-        color: root.navigation ? #fff7fb : root.enabled ? #23121b : #e6bed0;
-        font-weight: 650;
+        color: root.menu-item ? (root.enabled ? #d6d6d6 : #888) : root.navigation ? #fff7fb : root.enabled ? #23121b : #e6bed0;
+        font-weight: root.menu-item ? 400 : 650;
         horizontal-alignment: root.navigation ? left : center;
         vertical-alignment: center;
         accessible-role: none;
@@ -62,6 +63,23 @@ component FormLabel inherits Text {
     font-weight: 650;
 }
 
+component MenuCommand inherits ActionButton {
+    menu-item: true;
+    navigation: true;
+    max-height: 26px;
+    min-height: 26px;
+    border-radius: 3px;
+}
+
+component MenuPanel inherits Rectangle {
+    background: #202020;
+    border-color: #363636;
+    border-width: 1px;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: #0007;
+    drop-shadow-offset-y: 3px;
+}
+
 export component AppWindow inherits Window {
     title: "OwnCast";
     icon: @image-url("../assets/app_icon.png");
@@ -76,6 +94,8 @@ export component AppWindow inherits Window {
     in-out property <string> links;
     in property <int> format-index;
     in property <bool> video-mode;
+    in property <string> audio-folder;
+    in property <string> video-folder;
     in property <bool> busy;
     in property <bool> stoppable;
     in property <bool> has-pending;
@@ -142,25 +162,113 @@ export component AppWindow inherits Window {
     callback install-update(bool);
     callback copy-details();
 
-    MenuBar {
-        Menu { title: root.tr("Настройки", "Settings");
-            Menu { title: root.tr("Язык", "Language");
-                MenuItem { title: "Русский"; activated => { root.language-changed(false); } }
-                MenuItem { title: "English"; activated => { root.language-changed(true); } }
+    bar := Rectangle {
+        y: 0px;
+        width: root.width;
+        height: 32px;
+        background: #181818;
+        HorizontalLayout {
+            alignment: LayoutAlignment.start;
+            padding: 3px;
+            settings := MenuCommand {
+                width: 96px;
+                label: root.tr("Настройки", "Settings");
+                clicked => { preferences.show(); }
             }
-            Menu { title: root.tr("Папки загрузки", "Download folders");
-                MenuItem { title: root.tr("Папка для музыки…", "Audio folder…"); activated => { root.choose-folder(false); } }
-                MenuItem { title: root.tr("Папка для видео…", "Video folder…"); activated => { root.choose-folder(true); } }
-                MenuItem { title: root.tr("Открыть папку загрузки", "Open downloads folder"); activated => { root.open-folder(); } }
+            tools := MenuCommand {
+                width: 118px;
+                label: root.tr("Инструменты", "Tools");
+                clicked => { tools-menu.show(); }
+            }
+            MenuCommand {
+                width: 128px;
+                label: root.tr("О программе", "About OwnCast");
+                clicked => { about.show(); }
             }
         }
-        Menu { title: root.tr("Инструменты", "Tools");
-            MenuItem { title: root.tr("Проверить и обновить yt-dlp", "Check for updates and update yt-dlp"); enabled: root.can-check && !root.busy && !root.updating;
-                activated => { updates-panel.show(); root.install-update(false); } }
-            MenuItem { title: root.tr("Восстановить yt-dlp", "Restore yt-dlp"); enabled: root.can-check && !root.busy && !root.updating;
-                activated => { updates-panel.show(); root.install-update(true); } }
+    }
+
+    preferences := PopupWindow {
+        x: settings.x; y: bar.height; width: 224px; height: 69px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 5px;
+                spacing: 3px;
+                MenuCommand {
+                    label: root.tr("Язык", "Language");
+                    Text {
+                        text: root.english ? "English   ›" : "Русский   ›";
+                        color: #aaa;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        width: parent.width - 12px;
+                    }
+                    clicked => { preferences.close(); languages.show(); }
+                }
+                Rectangle { height: 1px; background: #363636; }
+                MenuCommand {
+                    label: root.tr("Папки загрузки…", "Download folders…");
+                    clicked => { preferences.close(); folders.show(); }
+                }
+            }
         }
-        Menu { title: root.tr("Справка", "Help"); MenuItem { title: root.tr("О программе", "About OwnCast"); activated => { about.show(); } } }
+    }
+
+    languages := PopupWindow {
+        x: settings.x; y: bar.height; width: 224px; height: 62px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 5px;
+                MenuCommand { label: "Русский"; selected: !root.english; clicked => { languages.close(); root.language-changed(false); } }
+                MenuCommand { label: "English"; selected: root.english; clicked => { languages.close(); root.language-changed(true); } }
+            }
+        }
+    }
+
+    folders := PopupWindow {
+        x: settings.x; y: bar.height; width: 500px; height: 148px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                for video in [false, true]: VerticalLayout {
+                    spacing: 4px;
+                    FormLabel { text: video ? root.tr("Папка для видео", "Video folder") : root.tr("Папка для музыки", "Audio folder"); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { text: video ? root.video-folder : root.audio-folder; read-only: true; horizontal-stretch: 1; }
+                        Button {
+                            text: root.tr("Изменить…", "Change…");
+                            clicked => { folders.close(); root.choose-folder(video); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tools-menu := PopupWindow {
+        x: tools.x; y: bar.height; width: 300px; height: 63px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 5px;
+                MenuCommand {
+                    label: root.tr("Проверить и обновить yt-dlp", "Check for updates and update yt-dlp");
+                    enabled: root.can-check && !root.busy && !root.updating;
+                    clicked => { tools-menu.close(); updates-panel.show(); root.install-update(false); }
+                }
+                Rectangle { height: 1px; background: #363636; }
+                MenuCommand {
+                    label: root.tr("Восстановить yt-dlp", "Restore yt-dlp");
+                    enabled: root.can-check && !root.busy && !root.updating;
+                    clicked => { tools-menu.close(); updates-panel.show(); root.install-update(true); }
+                }
+            }
+        }
     }
     updates-panel := PopupWindow {
         x: 16px; y: 36px; width: 350px; height: 145px;
@@ -180,21 +288,18 @@ export component AppWindow inherits Window {
         } }
     }
     about := PopupWindow {
-        x: root.width - self.width - 16px;
-        y: 96px;
-        width: 320px;
-        height: 76px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 344px;
+        height: 214px;
         close-policy: close-on-click-outside;
-        Rectangle {
-            background: #20252d;
-            border-color: #39414e;
-            border-width: 1px;
-            border-radius: 10px;
-            HorizontalLayout {
-                padding: 12px;
-                spacing: 12px;
-                Text { text: "OwnCast " + root.version; color: #ffffff; vertical-alignment: center; }
-                AboutSlint {}
+        MenuPanel {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                FormLabel { text: "OwnCast " + root.version; font-size: 19px; horizontal-alignment: center; }
+                AboutSlint { height: 112px; }
+                Button { text: root.tr("Закрыть", "Close"); clicked => { about.close(); } }
             }
         }
     }
@@ -227,6 +332,9 @@ export component AppWindow inherits Window {
     }
 
     HorizontalLayout {
+        y: bar.height;
+        height: root.height - bar.height;
+        width: root.width;
         Rectangle {
             width: root.sidebar-width;
             background: @linear-gradient(180deg, #64203c 0%, #92294f 100%);
@@ -360,16 +468,28 @@ export component AppWindow inherits Window {
                     text <=> root.links;
                     accessible-label: root.tr("Ссылки", "Links");
                     placeholder-text: root.tr("Вставьте одну или несколько ссылок", "Paste one or more links");
-                    height: 48px;
+                    height: root.prompt != "" ? 48px
+                        : root.selected-details != "" || root.can-remove ? 94px : 110px;
+                    key-pressed(event) => {
+                        if (event.modifiers.control && !event.modifiers.alt && (event.text == "м" || event.text == "М")) {
+                            self.paste();
+                            return accept;
+                        }
+                        reject
+                    }
                     horizontal-stretch: 1;
                 }
-                ActionButton {
+                VerticalLayout {
                     width: 148px;
-                    label: root.has-pending && root.links == ""
-                        ? root.tr("↓  Продолжить", "↓  Continue")
-                        : root.video-mode ? root.tr("↓  Скачать видео", "↓  Download video") : root.tr("↓  Скачать музыку", "↓  Download audio");
-                    enabled: !root.busy && !root.updating;
-                    clicked => { root.start(); }
+                    alignment: center;
+                    ActionButton {
+                        max-height: 36px;
+                        label: root.has-pending && root.links == ""
+                            ? root.tr("↓  Продолжить", "↓  Continue")
+                            : root.video-mode ? root.tr("↓  Скачать видео", "↓  Download video") : root.tr("↓  Скачать музыку", "↓  Download audio");
+                        enabled: !root.busy && !root.updating;
+                        clicked => { root.start(); }
+                    }
                 }
             }
             HorizontalLayout {
@@ -506,12 +626,17 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if !root.busy && root.summary != "Готово к работе": Text {
-                text: root.local(root.summary); color: #bac6d9; height: 18px; overflow: elide;
-            }
-            if root.busy: HorizontalLayout {
+            HorizontalLayout {
+                height: 32px;
                 spacing: 8px;
-                Rectangle {
+                if !root.busy: Text {
+                    text: root.local(root.summary);
+                    color: #bac6d9;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.busy: Rectangle {
                     horizontal-stretch: 1;
                     min-height: 32px;
                     accessible-role: progress-indicator;
@@ -534,7 +659,8 @@ export component AppWindow inherits Window {
                     }
                 }
                 if root.busy && root.prompt == "": Button {text: root.tr("Отменить задание", "Cancel job"); clicked => {root.cancel();} }
-                Button { text: root.tr("Остановить", "Stop after this job"); enabled: root.stoppable; clicked => { root.stop(); } }
+                if root.busy: Button { text: root.tr("Остановить", "Stop after this job"); enabled: root.stoppable; clicked => { root.stop(); } }
+                Button { text: root.tr("Показать сохраненное", "Show downloads"); clicked => { root.open-folder(); } }
 
             }
         }
