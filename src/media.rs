@@ -9,9 +9,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use url::Url;
+mod links;
+use links::resource_id;
+pub use links::{Link, PlaylistEntry, Probe, probe};
 
-use crate::tools::{Runner, ToolPaths, command};
+use crate::tools::{self, Problem, Runner, ToolPaths, command};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub enum AudioFormat {
@@ -145,212 +147,13 @@ impl VideoContainer {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Link {
-    url: Url,
-    index: Option<usize>,
-}
-impl Link {
-    pub fn parse(text: &str) -> Option<Self> {
-        let url = Url::parse(text).ok()?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return None;
-        }
-        Some(Self { url, index: None })
-    }
-    pub fn as_str(&self) -> &str {
-        self.url.as_str()
-    }
-    pub fn local(&self) -> bool {
-        match self.url.host() {
-            Some(url::Host::Ipv4(ip)) => {
-                ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-            }
-            Some(url::Host::Ipv6(ip)) => {
-                ip.is_loopback()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-                    || ip.is_unspecified()
-                    || ip.to_ipv4_mapped().is_some()
-            }
-            Some(url::Host::Domain(d)) => {
-                !d.contains('.') || d.ends_with(".local") || d.ends_with(".localhost")
-            }
-            None => true,
-        }
-    }
-    fn youtube(&self) -> bool {
-        matches!(
-            self.url.host_str(),
-            Some(
-                "www.youtube.com"
-                    | "youtube.com"
-                    | "m.youtube.com"
-                    | "music.youtube.com"
-                    | "youtu.be"
-            )
-        )
-    }
-    fn video_id(&self) -> Option<String> {
-        if !self.youtube() {
-            return None;
-        }
-        let mut parts = self.url.path_segments()?;
-        let first = parts.next()?;
-        let id = if self.url.host_str() == Some("youtu.be") {
-            first.to_owned()
-        } else {
-            match first {
-                "watch" => self
-                    .url
-                    .query_pairs()
-                    .find(|(k, _)| k == "v")?
-                    .1
-                    .into_owned(),
-                "shorts" | "live" | "embed" => parts.next()?.to_owned(),
-                _ => return None,
-            }
-        };
-        (!id.is_empty()
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
-        .then_some(id)
-    }
-    pub fn is_playlist(&self) -> bool {
-        self.youtube()
-            && (self.url.path() == "/playlist"
-                || self
-                    .url
-                    .query_pairs()
-                    .any(|(k, v)| k == "list" && !v.is_empty()))
-    }
-    pub fn needs_probe(&self) -> bool {
-        self.index.is_none() && (self.is_playlist() || self.video_id().is_none())
-    }
-    pub fn key(&self) -> String {
-        if let Some(i) = self.index {
-            return format!("index:{i}:{}", self.as_str());
-        }
-        if !self.is_playlist()
-            && let Some(id) = self.video_id()
-        {
-            return format!("youtube:{id}");
-        }
-        self.as_str().to_owned()
-    }
-    pub fn single_video(&self) -> Option<Self> {
-        self.video_id()?;
-        let mut url = self.url.clone();
-        url.set_query(None);
-        url.query_pairs_mut().extend_pairs(
-            self.url
-                .query_pairs()
-                .filter(|(k, _)| k != "list" && k != "index"),
-        );
-        Some(Self { url, index: None })
-    }
-}
-
-pub struct PlaylistEntry {
-    pub title: String,
-    pub link: Link,
-}
-#[derive(Deserialize)]
-struct Entry {
-    id: Option<String>,
-    title: Option<String>,
-    webpage_url: Option<String>,
-    url: Option<String>,
-    playlist_index: Option<usize>,
-    extractor_key: Option<String>,
-    ie_key: Option<String>,
-    #[serde(rename = "_type")]
-    kind: Option<String>,
-}
-impl Entry {
-    fn resolve(self, parent: &Link, position: usize) -> PlaylistEntry {
-        let fallback = || Link {
-            url: parent.url.clone(),
-            index: Some(self.playlist_index.unwrap_or(position)),
-        };
-        let page = self.webpage_url.as_deref().or({
-            if matches!(self.kind.as_deref(), Some("url" | "url_transparent")) {
-                self.url.as_deref()
-            } else {
-                None
-            }
-        });
-        let mut link = page
-            .and_then(Link::parse)
-            .filter(|l| l.as_str() != parent.as_str() && !l.local());
-        if link.is_none()
-            && self.ie_key.or(self.extractor_key).as_deref() == Some("Youtube")
-            && let Some(id) = self.id.as_deref().filter(|id| {
-                id.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-            })
-        {
-            link = Link::parse(&format!("https://www.youtube.com/watch?v={id}"));
-        }
-        PlaylistEntry {
-            title: nonempty(self.title)
-                .or(self.id)
-                .unwrap_or_else(|| format!("Элемент {position}")),
-            link: link.unwrap_or_else(fallback),
-        }
-    }
-}
-pub fn playlist(
-    tools: &ToolPaths,
-    link: &Link,
-    runner: &Runner,
-) -> Result<Option<Vec<PlaylistEntry>>> {
-    let mut entries = Vec::new();
-    let mut collection = link.is_playlist();
-    runner.stream(
-        yt_command(tools).args([
-            "--flat-playlist",
-            "--yes-playlist",
-            "--skip-download",
-            "--playlist-end",
-            "1001",
-            "--print",
-            "%(.{id,title,webpage_url,url,playlist_index,extractor_key,ie_key,_type})j",
-            "--print",
-            "playlist:collection",
-            "--",
-            link.as_str(),
-        ]),
-        Duration::from_secs(120),
-        |line| {
-            if line == "collection" {
-                collection = true;
-                return Ok(());
-            }
-            if entries.len() >= 1000 {
-                bail!("В списке больше 1000 элементов. Выберите меньшую подборку")
-            }
-            let entry: Entry = serde_json::from_str(line).context("Не удалось прочитать список")?;
-            collection |= entry.playlist_index.is_some();
-            entries.push(entry.resolve(link, entries.len() + 1));
-            Ok(())
-        },
-    )?;
-    if entries.is_empty() {
-        bail!("Плейлист пуст или недоступен")
-    }
-    Ok((collection || entries.len() > 1).then_some(entries))
-}
 fn nonempty(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.trim().is_empty())
 }
 pub enum Progress {
     Metadata {
+        source: Option<String>,
+        identity: Option<String>,
         title: Option<String>,
         duration: Option<f64>,
     },
@@ -365,7 +168,7 @@ pub enum Progress {
 pub enum Download {
     Saved(PathBuf),
     Existing(PathBuf),
-    WithoutCover(PathBuf),
+    WithoutCover(PathBuf, String),
 }
 
 #[derive(Default, Deserialize)]
@@ -373,6 +176,7 @@ struct Metadata {
     id: Option<String>,
     extractor_key: Option<String>,
     height: Option<u32>,
+    thumbnail: Option<String>,
     artist: Option<String>,
     creator: Option<String>,
     uploader: Option<String>,
@@ -383,11 +187,9 @@ struct Metadata {
 }
 
 fn yt_command(tools: &ToolPaths) -> std::process::Command {
-    let mut child = command(&tools.yt_dlp);
+    let mut child = tools::yt_dlp(&tools.yt_dlp);
     child
         .args([
-            "--ignore-config",
-            "--no-plugin-dirs",
             "--no-js-runtimes",
             "--no-remote-components",
             "--encoding",
@@ -438,27 +240,17 @@ fn parse_progress(value: &str) -> Option<Progress> {
     })
 }
 
-pub fn download(
+fn download_command(
     tools: &ToolPaths,
     link: &Link,
     format: MediaFormat,
-    output: &Path,
-    runner: &Runner,
-    mut progress: impl FnMut(Progress),
-) -> Result<Download> {
-    fs::create_dir_all(output).with_context(|| format!("Папка загрузок: {}", output.display()))?;
-    // Создаём временную папку в папке назначения
-    let work = tempfile::Builder::new()
-        .prefix(".youtube-audio-")
-        .tempdir_in(output)?;
-
-    let thumbnail = work.path().join("media.jpg");
-    let mut metadata = Metadata::default();
-    let mut media_path = None;
-    let mut preview_sent = false;
+    work: &Path,
+    info: Option<&Path>,
+    thumbnail: bool,
+) -> std::process::Command {
     let mut child = yt_command(tools);
     configure(&mut child, format);
-    child.arg("--paths").arg(work.path()).args([
+    child.arg("--paths").arg(work).args([
         "--output",
         "media.%(ext)s",
         "--playlist-items",
@@ -472,41 +264,68 @@ pub fn download(
     child.args([
         "--no-simulate",
         "--embed-metadata",
-        "--write-thumbnail",
-        "--convert-thumbnails",
-        "jpg",
+        if thumbnail {"--write-thumbnail"} else {"--no-write-thumbnail"},
+        "--output",
+        "thumbnail:art.%(ext)s",
         "--progress",
         "--newline",
         "--no-colors",
         "--progress-delta",
         "0.2",
         "--progress-template",
-        "download:percent:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s",
+        "download:percent:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str,progress._total_bytes_estimate_str)s|%(info.format_id)s",
         "--print",
-        "before_dl:info:%(.{artist,creator,uploader,channel,track,title,duration,id,extractor_key,height})j",
+        "before_dl:parts:%(requested_formats.:.format_id)j",
+        "--print",
+        "before_dl:info:%(.{artist,creator,uploader,channel,track,title,duration,id,extractor_key,height,thumbnail})j",
         "--print",
         "after_move:file:%(filepath)j",
-    ])
-    .args(["--", link.as_str()]);
-    runner.stream(&mut child, Duration::from_secs(600), |line| {
-        if let Some(value) = line.strip_prefix("info:") {
+    ]);
+    if let Some(path) = info {
+        child.arg("--load-info-json").arg(path);
+    } else {
+        child.args(["--", link.as_str()]);
+    }
+    child
+}
+pub fn download(
+    tools: &ToolPaths,
+    link: &Link,
+    format: MediaFormat,
+    output: &Path,
+    runner: &Runner,
+    info: Option<&Path>,
+    mut progress: impl FnMut(Progress),
+) -> Result<Download> {
+    fs::create_dir_all(output).context(Problem::Folder)?;
+    // Создаём временную папку в папке назначения
+    let work = tempfile::Builder::new()
+        .prefix(".owncast-")
+        .tempdir_in(output)
+        .context(Problem::Folder)?;
+
+    let mut metadata = Metadata::default();
+    let mut media_path = None;
+
+    let mut parts = Vec::<String>::new();
+    let mut on_line = |line: &str| -> Result<()> {
+        if let Some(value) = line.strip_prefix("parts:") {
+            parts = serde_json::from_str(value).unwrap_or_default();
+        } else if let Some(value) = line.strip_prefix("info:") {
             let loaded: Metadata =
                 serde_json::from_str(value).context("Некорректные метаданные")?;
             progress(Progress::Metadata {
+                source: loaded.extractor_key.clone(),
+                identity: resource_id(loaded.extractor_key.as_deref(), loaded.id.as_deref()),
                 title: loaded.track.as_ref().or(loaded.title.as_ref()).cloned(),
                 duration: loaded.duration,
             });
             metadata = loaded;
         } else if let Some(value) = line.strip_prefix("percent:") {
-            if let Some(event) = parse_progress(value) {
-                progress(event)
-            }
-            if format.is_video()
-                && !preview_sent
-                && let Ok(bytes) = preview(&thumbnail)
-            {
-                preview_sent = true;
-                progress(Progress::Cover(bytes));
+            if let Some(Progress::Download { fraction, volume }) = parse_progress(value) {
+                let fraction =
+                    stream_progress(&parts, value.rsplit('|').next().unwrap_or(""), fraction);
+                progress(Progress::Download { fraction, volume })
             }
         } else if let Some(value) = line.strip_prefix("file:") {
             if media_path.is_some() {
@@ -515,51 +334,39 @@ pub fn download(
             media_path = Some(serde_json::from_str::<PathBuf>(value)?);
         }
         Ok(())
-    })?;
-    runner.check()?;
-    let media_path = media_path.context("Загрузчик не сообщил имя готового файла")?;
-    let media_path = media_path.canonicalize()?;
-    if media_path.parent() != Some(work.path().canonicalize()?.as_path())
-        || media_path.file_stem() != Some(OsStr::new("media"))
-    {
-        bail!("Загрузчик вернул неожиданный путь к файлу");
-    }
-    validate_file(&media_path)?;
-    if let MediaFormat::Video { quality, .. } = format
-        && let Some(limit) = quality.height()
-    {
-        let height = if let Some(h) = metadata.height {
-            h
-        } else {
-            runner
-                .capture(
-                    command(&tools.ffprobe)
-                        .args([
-                            "-v",
-                            "error",
-                            "-select_streams",
-                            "V:0",
-                            "-show_entries",
-                            "stream=height",
-                            "-of",
-                            "csv=p=0",
-                        ])
-                        .arg(&media_path),
-                    Duration::from_secs(30),
-                )?
-                .trim()
-                .parse::<u32>()
-                .context("Не удалось определить разрешение видео")?
-        };
-        if height == 0 || height > limit {
-            bail!("Requested format: доступно видео {height}p, выбран предел {limit}p")
+    };
+    let mut cmd = download_command(tools, link, format, work.path(), info, true);
+    let timeout = Duration::from_secs(600);
+    let mut art_error = None;
+    if let Err(error) = runner.stream(&mut cmd, timeout, &mut on_line) {
+        // Some extractors treat a failed thumbnail request as fatal.
+        if !error.is::<tools::ProcessFailure>()
+            || !error
+                .to_string()
+                .to_ascii_lowercase()
+                .lines()
+                .any(|line| line.contains("error:") && line.contains("thumbnail"))
+        {
+            return Err(error);
         }
+        art_error = Some(format!("{error:#}"));
+        let mut retry = download_command(tools, link, format, work.path(), info, false);
+        runner.stream(&mut retry, timeout, on_line)?;
     }
-    let extension = media_path
-        .extension()
-        .and_then(OsStr::to_str)
-        .filter(|ext| valid_extension(ext, format))
-        .context("Неожиданный формат файла")?;
+    runner.check()?;
+    let path = media_path.context("Загрузчик не сообщил имя готового файла")?;
+    let (media_path, extension) =
+        validate_result(&path, work.path(), tools, runner, format, metadata.height)?;
+    let extension = extension.as_str();
+    if link.index.is_some()
+        && let (Some(expected), Some(actual)) = (
+            &link.identity,
+            resource_id(metadata.extractor_key.as_deref(), metadata.id.as_deref()),
+        )
+        && expected != &actual
+    {
+        bail!("Порядок элементов коллекции изменился. Заново добавьте ссылку")
+    }
     let identity = format!(
         "{}-{}",
         metadata.extractor_key.as_deref().unwrap_or("media"),
@@ -585,63 +392,212 @@ pub fn download(
         _ => identity,
     };
     let save = |ready: &Path| save_media(ready, output, &name, saved_extension, &suffix, runner);
-    if format.is_video() {
-        if !preview_sent && let Ok(bytes) = preview(&thumbnail) {
-            progress(Progress::Cover(bytes));
-        }
-        return save(&media_path);
+    let without_art = |details: Option<String>| {
+        Ok(match (save(&media_path)?, details) {
+            (Download::Saved(path), Some(reason)) if !format.is_video() => {
+                Download::WithoutCover(path, reason)
+            }
+            (other, _) => other,
+        })
+    };
+    if art_error.is_some() {
+        return without_art(art_error);
     }
-    if !thumbnail.is_file() {
-        return save(&media_path);
+    let Some(thumbnail) = fs::read_dir(work.path())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.file_stem() == Some(OsStr::new("art")) && p.is_file())
+    else {
+        return without_art(
+            metadata
+                .thumbnail
+                .map(|_| "yt-dlp не удалось получить обложку".into()),
+        );
+    };
+    if !format.is_video() {
+        progress(Progress::Processing);
     }
-    progress(Progress::Processing);
-    let processed = (|| -> Result<PathBuf> {
-        let mut ready = media_path.clone();
-        let cover = work.path().join("cover.jpg");
-        runner.capture(
-            command(&tools.ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-i"])
-                .arg(&thumbnail)
-                .args([
-                    "-vf",
-                    r"crop=min(iw\,ih):min(iw\,ih),scale=512:512",
-                    "-frames:v",
-                    "1",
-                    "-q:v",
-                    "3",
-                    "-update",
-                    "1",
-                ])
-                .arg(&cover),
-            Duration::from_secs(90),
-        )?;
-        let image = preview(&cover)?;
-        if matches!(extension, "mp3" | "m4a" | "flac" | "ogg" | "opus") {
-            let tagged = work.path().join(format!("tagged.{extension}"));
-            embed_cover(
-                &tools.ffmpeg,
-                &ready,
-                (&cover, &image),
-                &tagged,
-                (&artist, &title),
-                runner,
-            )?;
-            validate_file(&tagged)?;
-            ready = tagged;
-        }
-        progress(Progress::Cover(image));
-        Ok(ready)
-    })();
+    let processed = process_art(
+        tools,
+        &media_path,
+        &thumbnail,
+        (&artist, &title),
+        runner,
+        format.is_video(),
+        &mut progress,
+    );
     match processed {
         Ok(path) => save(&path),
-        Err(_) => {
+        Err(error) => {
             runner.check()?;
-            match save(&media_path)? {
-                Download::Saved(p) => Ok(Download::WithoutCover(p)),
-                other => Ok(other),
-            }
+            without_art(Some(format!("{error:#}")))
         }
     }
+}
+
+fn stream_progress(parts: &[String], current: &str, fraction: f32) -> f32 {
+    if parts.len() < 2 {
+        return fraction;
+    }
+    let i = parts.iter().position(|v| v == current).unwrap_or(0);
+    (i as f32 + fraction) / parts.len() as f32
+}
+
+fn validate_result(
+    path: &Path,
+    work: &Path,
+    tools: &ToolPaths,
+    runner: &Runner,
+    format: MediaFormat,
+    height: Option<u32>,
+) -> Result<(PathBuf, String)> {
+    let path = path.canonicalize()?;
+    if path.parent() != Some(work.canonicalize()?.as_path())
+        || path.file_stem() != Some(OsStr::new("media"))
+    {
+        bail!(Problem::InvalidMedia)
+    }
+    validate_file(&path).context(Problem::InvalidMedia)?;
+    let mut ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let limit = match format {
+        MediaFormat::Video { quality, .. } => quality.height(),
+        _ => None,
+    };
+    let unknown = !valid_extension(&ext, format);
+    let mut h = height;
+    if unknown || (format.is_video() && h.is_none()) {
+        let mut probe = command(&tools.ffprobe);
+        probe
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-show_entries",
+                "stream=codec_type,height:stream_disposition=attached_pic:format=format_name",
+                "-of",
+                "json",
+            ])
+            .arg(&path);
+        let data = runner
+            .capture(&mut probe, Duration::from_secs(30))
+            .context(Problem::InvalidMedia)?;
+        let json: serde_json::Value = serde_json::from_str(&data)?;
+        let streams = json["streams"].as_array().context(Problem::InvalidMedia)?;
+        let video = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
+        if format.is_video() != video.is_some()
+            || (!format.is_video() && !streams.iter().any(|s| s["codec_type"] == "audio"))
+        {
+            bail!(Problem::InvalidMedia)
+        }
+        h = video
+            .and_then(|v| v["height"].as_u64())
+            .and_then(|n| n.try_into().ok());
+        if unknown {
+            if !matches!(
+                format,
+                MediaFormat::Video {
+                    container: VideoContainer::Auto,
+                    ..
+                } | MediaFormat::Audio(AudioFormat::Auto)
+            ) {
+                bail!(Problem::Container)
+            }
+            let family = json["format"]["format_name"].as_str().unwrap_or_default();
+            ext = match family.split(',').next().unwrap_or_default() {
+                "matroska" => {
+                    if format.is_video() {
+                        "mkv"
+                    } else {
+                        "mka"
+                    }
+                }
+                "mov" => {
+                    if format.is_video() {
+                        "mp4"
+                    } else {
+                        "m4a"
+                    }
+                }
+                "mpegts" => "ts",
+                "asf" => {
+                    if format.is_video() {
+                        "wmv"
+                    } else {
+                        "wma"
+                    }
+                }
+                e if valid_extension(e, format) => e,
+                _ => return Err(Problem::InvalidMedia.into()),
+            }
+            .to_owned()
+        }
+    }
+    if let Some(limit) = limit
+        && !h.is_some_and(|n| n > 0 && n <= limit)
+    {
+        bail!(Problem::Resolution)
+    }
+    Ok((path, ext))
+}
+
+fn process_art(
+    tools: &ToolPaths,
+    media: &Path,
+    thumbnail: &Path,
+    tags: (&str, &str),
+    runner: &Runner,
+    video: bool,
+    progress: &mut impl FnMut(Progress),
+) -> Result<PathBuf> {
+    let work = thumbnail.parent().context("Нет каталога обложки")?;
+    let cover = work.join("cover.jpg");
+    let filter = if video {
+        "scale=320:180:force_original_aspect_ratio=decrease"
+    } else {
+        r"crop=min(iw\,ih):min(iw\,ih),scale=512:512"
+    };
+    runner.capture(
+        command(&tools.ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(thumbnail)
+            .args(["-vf", filter, "-frames:v", "1", "-q:v", "3", "-update", "1"])
+            .arg(&cover),
+        Duration::from_secs(90),
+    )?;
+    let image = preview(&cover)?;
+    let mut ready = media.to_owned();
+    if !video
+        && let Some(ext @ ("mp3" | "m4a" | "flac" | "ogg" | "opus")) =
+            media.extension().and_then(OsStr::to_str)
+    {
+        let tagged = work.join(format!("tagged.{ext}"));
+        embed_cover(
+            &tools.ffmpeg,
+            media,
+            (&cover, &image),
+            &tagged,
+            tags,
+            runner,
+        )?;
+        validate_file(&tagged)?;
+        ready = tagged
+    }
+    progress(Progress::Cover(image));
+    Ok(ready)
 }
 
 fn embed_cover(
@@ -823,7 +779,7 @@ fn save_media(
                 + 2,
         );
         if limit < 1 {
-            bail!("Папка загрузок: слишком длинный путь")
+            return Err(anyhow::anyhow!("Слишком длинный путь").context(Problem::Folder));
         }
         let mut budget = limit;
         let base: String = name
@@ -850,7 +806,13 @@ fn save_media(
             Err(_) => {}
         }
         let mut staged = tempfile::NamedTempFile::new_in(folder)?;
-        io::copy(&mut fs::File::open(ready)?, &mut staged)?;
+        let mut source = fs::File::open(ready)?;
+        loop {
+            runner.check()?;
+            if io::copy(&mut (&mut source).take(1024 * 1024), &mut staged)? == 0 {
+                break;
+            }
+        }
         staged.as_file().sync_all()?;
         runner.check()?;
         match staged.persist_noclobber(&destination) {
@@ -930,34 +892,10 @@ mod tests {
         }
     }
     #[test]
-    fn urls_and_playlist_entries() {
-        for url in [
-            "javascript:alert(1)",
-            "data:,abc",
-            "file:///test",
-            "https://user:pass@site.com",
-        ] {
-            assert!(Link::parse(url).is_none())
-        }
-        assert!(
-            Link::parse("http://127.0.0.1:9000/example")
-                .unwrap()
-                .local()
-        );
-        let page = Link::parse("https://example.org/album").unwrap();
-        let e: Entry =
-            serde_json::from_str(r#"{"id":"1","playlist_index":4,"title":"Track"}"#).unwrap();
-        assert_eq!(e.resolve(&page, 1).link.index, Some(4));
-        let e: Entry =
-            serde_json::from_str(r#"{"id":"23","_type":"url","url":"https://vimeo.com/23"}"#)
-                .unwrap();
-        assert_eq!(e.resolve(&page, 1).link.as_str(), "https://vimeo.com/23");
-        assert_eq!(
-            Link::parse("https://youtu.be/abc?si=22").unwrap().key(),
-            Link::parse("https://music.youtube.com/watch?v=abc")
-                .unwrap()
-                .key()
-        );
+    fn split_stream_progress() {
+        let parts = vec!["video".into(), "audio".into()];
+        assert_eq!(stream_progress(&parts, "video", 1.), 0.5);
+        assert_eq!(stream_progress(&parts, "audio", 0.5), 0.75);
     }
     #[test]
     fn malformed_progress_and_names() {
@@ -978,6 +916,14 @@ mod tests {
         fs::write(&source, b"")?;
         assert!(validate_file(&source).is_err());
         fs::write(&source, b"fixture")?;
+        let long = root.path().join("д".repeat(240));
+        let Err(error) = save_media(&source, &long, "x", "mp4", "id", &Runner::default()) else {
+            bail!("path must be rejected")
+        };
+        assert!(matches!(
+            error.downcast_ref::<Problem>(),
+            Some(Problem::Folder)
+        ));
         let save = || {
             save_media(
                 &source,
@@ -993,22 +939,114 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires bundled tools and a loopback fixture"]
-    fn loopback_containers_and_audio() -> Result<()> {
+    fn bundled_tools() -> ToolPaths {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("bundle/tools");
-        let tools = ToolPaths {
+        ToolPaths {
             yt_dlp: tool_file(&root, "yt-dlp"),
             ffmpeg: tool_file(&root, "ffmpeg"),
             ffprobe: tool_file(&root, "ffprobe"),
             deno: tool_file(&root, "deno"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local fixtures from test-local.py"]
+    fn split_formats_and_broken_art() -> Result<()> {
+        let tools = bundled_tools();
+        let runner = Runner::default();
+        let folder = tempfile::tempdir()?;
+        let base = std::env::var("LOCAL_MEDIA_TEST_URL")?;
+        let link = Link::parse(&format!("{base}/test.mp4")).unwrap();
+        let info = folder.path().join("fixture.info.json");
+        let mut record = serde_json::json!({
+            "id":"123", "title":"Fixture", "extractor_key":"Fixture", "extractor":"fixture",
+            "webpage_url":link.as_str(),
+            "formats":[
+                {"url":format!("{base}/audio.m4a"), "format_id":"a", "ext":"m4a", "acodec":"aac","vcodec":"none"},
+                {"url":format!("{base}/video.mp4"), "format_id":"v1", "ext":"mp4", "acodec":"none","vcodec":"h264","height":240},
+                {"url":format!("{base}/large.mp4"), "format_id":"v2", "ext":"mp4", "acodec":"none","vcodec":"h264","height":720}
+            ]
+        });
+        fs::write(&info, serde_json::to_vec(&record)?)?;
+        for quality in VideoQuality::ALL {
+            let mut values = Vec::new();
+            let video = MediaFormat::Video {
+                quality,
+                container: VideoContainer::Mp4,
+            };
+            let dest = folder.path().join(quality.label());
+            let Download::Saved(path) =
+                download(&tools, &link, video, &dest, &runner, Some(&info), |event| {
+                    if let Progress::Download { fraction, .. } = event {
+                        values.push(fraction)
+                    }
+                })?
+            else {
+                bail!("missing video")
+            };
+            let height = capture(
+                command(&tools.ffprobe)
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=height",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(path),
+            )?;
+            assert_eq!(
+                height.trim(),
+                if quality == VideoQuality::P480 {
+                    "240"
+                } else {
+                    "720"
+                }
+            );
+            assert!(
+                values.contains(&0.5) && values.last() == Some(&1.) && values.is_sorted(),
+                "{values:?}"
+            );
+        }
+        record["thumbnail"] = serde_json::json!(format!("{base}/broken.jpg"));
+        fs::write(&info, serde_json::to_vec(&record)?)?;
+        let audio = MediaFormat::Audio(AudioFormat::Aac);
+        let Download::WithoutCover(path, details) = download(
+            &tools,
+            &link,
+            audio,
+            folder.path(),
+            &runner,
+            Some(&info),
+            |_| {},
+        )?
+        else {
+            bail!("expected warning")
         };
+        assert!(path.metadata()?.len() > 0 && !details.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires bundled tools and a loopback fixture"]
+    fn loopback_containers_and_audio() -> Result<()> {
+        let tools = bundled_tools();
         let folder = tempfile::tempdir()?;
         let base = std::env::var("LOCAL_MEDIA_TEST_URL")?;
         let webm = Link::parse(&format!("{base}/test.webm")).unwrap();
         let mp4 = Link::parse(&format!("{base}/test.mp4")).unwrap();
         let runner = Runner::default();
-        assert!(playlist(&tools, &mp4, &runner)?.is_none());
+        let prepare = |link: &Link| -> Result<_> {
+            let Probe::Single { info, .. } = probe(&tools, link, &runner)? else {
+                bail!("unexpected playlist")
+            };
+            Ok(info)
+        };
+        let direct = prepare(&mp4)?;
+        let vp9 = prepare(&webm)?;
         let formats = VideoContainer::ALL
             .into_iter()
             .map(|container| MediaFormat::Video {
@@ -1029,7 +1067,14 @@ mod tests {
                 &mp4
             };
             let dest = folder.path().join(format!("Проверка 100% {i}"));
-            let Download::Saved(path) = download(&tools, url, fmt, &dest, &runner, |_| {})? else {
+            let info = if url.as_str() == webm.as_str() {
+                &vp9
+            } else {
+                &direct
+            };
+            let Download::Saved(path) =
+                download(&tools, url, fmt, &dest, &runner, Some(info.path()), |_| {})?
+            else {
                 bail!("Не сохранено")
             };
             let probe = capture(
@@ -1048,21 +1093,31 @@ mod tests {
             assert_eq!(probe.contains("video"), fmt.is_video());
             eprintln!("{}: {}", fmt.description(), path.display());
         }
+        let incompatible = MediaFormat::Video {
+            quality: VideoQuality::Best,
+            container: VideoContainer::WebM,
+        };
+        let bad = folder.path().join("incompatible");
+        assert!(
+            download(
+                &tools,
+                &mp4,
+                incompatible,
+                &bad,
+                &runner,
+                Some(direct.path()),
+                |_| {}
+            )
+            .is_err()
+        );
+        assert!(fs::read_dir(bad)?.next().is_none());
         Ok(())
     }
 
     #[test]
     #[ignore = "requires bundled tools and a public YouTube URL in YOUTUBE_TEST_VIDEO"]
     fn downloads_audio_and_video_to_separate_folders() -> Result<()> {
-        let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bundle")
-            .join("tools");
-        let tools = ToolPaths {
-            yt_dlp: tool_file(&bundle, "yt-dlp"),
-            ffmpeg: tool_file(&bundle, "ffmpeg"),
-            ffprobe: tool_file(&bundle, "ffprobe"),
-            deno: tool_file(&bundle, "deno"),
-        };
+        let tools = bundled_tools();
         let link = Link::parse(&std::env::var("YOUTUBE_TEST_VIDEO")?)
             .context("Ожидалась ссылка на YouTube")?;
         let folder = tempfile::tempdir()?;
@@ -1085,6 +1140,7 @@ mod tests {
                 format,
                 &destination,
                 &Runner::default(),
+                None,
                 |progress| {
                     reported_progress |= matches!(progress, Progress::Download { .. });
                 },
@@ -1124,27 +1180,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_web_urls_and_preserves_video() {
-        assert!(Link::parse("https://www.tiktok.com/@test/video/42").is_some());
-        assert!(Link::parse("file:///C:/data").is_none());
-        assert!(Link::parse("https://attacker@youtube.com/watch?v=other").is_none());
-        let video =
-            Link::parse("https://www.youtube.com/watch?v=some-video&list=some-list&index=2")
-                .expect("valid YouTube URL");
-        assert!(video.is_playlist());
-        assert_eq!(
-            video.single_video().unwrap().as_str(),
-            "https://www.youtube.com/watch?v=some-video"
-        );
-        assert!(
-            Link::parse("https://youtube.com/playlist?list=sample")
-                .unwrap()
-                .single_video()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn audio_destination_is_never_overwritten() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let source = folder.path().join("audio.opus");
@@ -1169,11 +1204,9 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and ffprobe from prepare-tools.ps1"]
     fn embeds_square_cover_and_tags_in_audio() -> Result<()> {
-        let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bundle")
-            .join("tools");
-        let ffmpeg = crate::tools::tool_file(&bundle, "ffmpeg");
-        let ffprobe = crate::tools::tool_file(&bundle, "ffprobe");
+        let ToolPaths {
+            ffmpeg, ffprobe, ..
+        } = bundled_tools();
         let folder = tempfile::tempdir()?;
         let cover = folder.path().join("cover.jpg");
         capture(

@@ -20,7 +20,7 @@ use crate::{
     },
     queue::*,
     settings::Settings,
-    tools::{self, Locations, Runner},
+    tools::{self, Locations, Problem, Runner},
     updates,
 };
 
@@ -28,6 +28,7 @@ enum Event {
     Progress(usize, Progress),
     Playlist(usize, Result<Vec<PlaylistEntry>>),
     Track(usize, Result<Download>),
+    Local(usize),
     Checked(Result<String>),
     Updated(Result<String>),
 }
@@ -53,19 +54,7 @@ pub fn run() -> Result<()> {
     let locations = Locations::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let settings_path = locations.data.join("settings.json");
-    let (mut settings, warning) = match tools::read_json::<Settings>(&settings_path) {
-        Ok(settings) => (settings, None),
-        Err(error) => {
-            let backup = settings_path.with_extension(format!(
-                "{}.bak",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos()
-            ));
-            std::fs::copy(&settings_path, backup)?;
-            (Settings::default(), Some(error.to_string()))
-        }
-    };
+    let (mut settings, warning) = Settings::load(&settings_path);
     if settings.folder.as_os_str().is_empty() {
         settings.folder = dirs::download_dir()
             .or_else(dirs::home_dir)
@@ -74,7 +63,7 @@ pub fn run() -> Result<()> {
     if settings.video_folder.as_os_str().is_empty() {
         settings.video_folder = dirs::video_dir()
             .filter(|path| path != &settings.folder)
-            .unwrap_or_else(|| settings.folder.join("YouTube Video"));
+            .unwrap_or_else(|| settings.folder.join("OwnCast Video"));
     }
     settings.show_mode(&ui);
     if let Some(warning) = warning {
@@ -266,8 +255,13 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
     ui.on_skip(move || {
         if let Some(ui) = weak.upgrade() {
             let mut controller = controller.borrow_mut();
-            if let Some(id) = controller.selected {
-                controller.queue.jobs[id].failure = None;
+            if let Some(id) = controller.selected
+                && controller.queue.jobs[id].failure.take().is_some()
+            {
+                controller.queue.jobs[id].outcome = Some(Outcome::Skipped);
+                if controller.queue.active.is_none() {
+                    ui.set_queue_caption(controller.queue.stats().summary().into())
+                }
                 controller.row(id, None, "Пропущено", false);
                 controller.selection(&ui);
             }
@@ -428,7 +422,7 @@ impl Controller {
                         .next()
                         .unwrap_or_default()
                         .to_owned();
-                    let id = self.add(link, &title, false, options.clone());
+                    let id = self.add(link, &title, options.clone());
                     self.queue.pending.push_back(id);
                 }
             } else {
@@ -451,24 +445,25 @@ impl Controller {
         self.launch_next(ui);
     }
 
-    fn add(&mut self, link: Link, title: &str, single: bool, options: DownloadOptions) -> usize {
-        let id = self.queue.jobs.len();
-        let media = options.format.description();
-        self.queue.jobs.push(Job {
-            probe: !single && link.needs_probe(),
-            confirmed: false,
-            result: None,
-            link,
-            options,
-            failure: None,
-        });
+    fn add(&mut self, link: Link, title: &str, options: DownloadOptions) -> usize {
+        let probe = link.needs_probe();
+        let id = self.queue.push(link, options, probe);
+        self.add_row(id, title);
+        id
+    }
+    fn add_row(&self, id: usize, title: &str) {
+        let job = &self.queue.jobs[id];
+        let media = format!(
+            "{} · {}",
+            job.link.source(),
+            job.options.format.description()
+        );
         self.model.push(QueueRow {
             title: title.into(),
             media: media.into(),
             status: "В очереди".into(),
             failed: false,
         });
-        id
     }
 
     fn row(&self, id: usize, title: Option<String>, status: &str, failed: bool) {
@@ -485,22 +480,17 @@ impl Controller {
     }
 
     fn launch_next(&mut self, ui: &AppWindow) {
-        let next = if self.queue.stopping {
-            None
-        } else {
-            self.queue.pending.pop_front()
-        };
-        let Some(id) = next else {
-            self.queue.pending.append(&mut self.queue.paused);
+        let Some(id) = self.queue.next() else {
             ui.set_busy(false);
             ui.set_stoppable(false);
             ui.set_has_pending(!self.queue.pending.is_empty());
-            let stats = self.queue.stats.summary();
+            let totals = self.queue.stats();
+            let stats = totals.summary();
             ui.set_queue_caption(stats.clone().into());
             if self.queue.pending.is_empty() {
                 ui.set_progress(1.0);
                 ui.set_summary(
-                    if self.queue.stats.failed > 0 {
+                    if totals.failed > 0 {
                         "Завершено с ошибками"
                     } else {
                         "Очередь завершена"
@@ -513,7 +503,6 @@ impl Controller {
             self.selection(ui);
             return;
         };
-        self.queue.active = Some(id);
         ui.set_busy(true);
         ui.set_stoppable(true);
         ui.set_has_pending(false);
@@ -525,76 +514,22 @@ impl Controller {
         ui.set_progress(self.queue.overall(0.0));
         self.selection(ui);
         let job = &self.queue.jobs[id];
-        if job.link.local() && !job.confirmed {
-            self.local_prompt = true;
-            ui.set_no_list(false);
-            ui.set_local_prompt(true);
-            ui.set_can_download_video(false);
-            ui.set_prompt("Ссылка ведёт в локальную сеть. Продолжить?".into());
-            self.playlist = Some((id, Vec::new()));
-            return;
-        }
-        let playlist = job.probe;
-        let options = job.options.clone();
-        ui.set_current_video(options.format.is_video());
-        let status = if playlist {
+        ui.set_current_video(job.options.format.is_video());
+        let status = if job.probe {
             "Проверка ссылки"
         } else {
             "Получение данных"
         };
-        ui.set_current_title(
-            if playlist {
-                "Плейлист"
-            } else {
-                "Получение данных"
-            }
-            .into(),
-        );
+        ui.set_current_title(status.into());
         self.row(id, None, status, false);
         ui.set_summary(status.into());
-        let (locations, sender, link) = (
-            self.locations.clone(),
-            self.sender.clone(),
-            job.link.clone(),
-        );
+        let (locations, sender) = (self.locations.clone(), self.sender.clone());
         self.runner = Runner::default();
         let runner = self.runner.clone();
+        let job = job.clone();
         thread::spawn(move || {
-            let run = || -> Result<Event> {
-                let _lock = locations.lock(false)?;
-                let tools = locations.resolve();
-                for (path, name) in [
-                    (&tools.yt_dlp, "yt-dlp"),
-                    (&tools.ffmpeg, "ffmpeg"),
-                    (&tools.ffprobe, "ffprobe"),
-                    (&tools.deno, "Deno"),
-                ] {
-                    ensure!(
-                        path.is_file(),
-                        "В комплекте отсутствует {name}: {}",
-                        path.display()
-                    );
-                }
-                if playlist {
-                    match media::playlist(&tools, &link, &runner) {
-                        Ok(Some(entries)) => return Ok(Event::Playlist(id, Ok(entries))),
-                        Ok(None) => {}
-                        Err(e) => return Ok(Event::Playlist(id, Err(e))),
-                    }
-                }
-                let result = media::download(
-                    &tools,
-                    &link,
-                    options.format,
-                    &options.folder,
-                    &runner,
-                    |progress| {
-                        let _ = sender.send(Event::Progress(id, progress));
-                    },
-                );
-                Ok(Event::Track(id, result))
-            };
-            let event = run().unwrap_or_else(|e| Event::Track(id, Err(e)));
+            let event = run_job(id, &job, &locations, &runner, &sender)
+                .unwrap_or_else(|e| Event::Track(id, Err(e)));
             let _ = sender.send(event);
         });
     }
@@ -633,44 +568,46 @@ impl Controller {
         match choice {
             0 => {
                 if let Some(link) = self.queue.jobs[id].link.single_video() {
+                    let key = (link.key(), self.queue.jobs[id].options.clone());
+                    if self.queue.pending_keys().contains(&key)
+                        || self.queue.jobs.iter().any(|j| {
+                            j.result.as_ref().is_some_and(|p| p.is_file()) && j.key() == key
+                        })
+                    {
+                        self.queue.jobs[id].outcome = Some(Outcome::Skipped);
+                        self.queue.finished += 1;
+                        self.row(id, None, "Повтор пропущен", false);
+                        self.launch_next(ui);
+                        return;
+                    }
                     self.queue.jobs[id].link = link;
                     self.queue.jobs[id].probe = false;
                     self.queue.pending.push_front(id);
                 }
             }
             1 => {
-                let options = self.queue.jobs[id].options.clone();
-                let mut seen = self.queue.pending_keys();
-                let mut jobs = Vec::new();
-                for entry in entries {
-                    let key = (entry.link.key(), options.clone());
-                    if !self.queue.seen.contains(&key) && seen.insert(key) {
-                        jobs.push(self.add(entry.link, &entry.title, true, options.clone()));
-                    }
+                let added = self.queue.expand(id, entries);
+                for (i, title) in &added {
+                    self.add_row(*i, title)
                 }
                 self.row(
                     id,
                     None,
-                    &format!("Добавлено элементов: {}", jobs.len()),
+                    &format!("Добавлено элементов: {}", added.len()),
                     false,
                 );
-                self.queue.total = self.queue.total.saturating_sub(1) + jobs.len();
-                for id in jobs.into_iter().rev() {
-                    self.queue.pending.push_front(id);
-                }
             }
             _ => {
                 self.row(id, None, "Пропущено", false);
-                self.queue.stats.skipped += 1;
+                self.queue.jobs[id].outcome = Some(Outcome::Skipped);
                 self.queue.finished += 1;
             }
         }
         self.launch_next(ui);
     }
 
-    fn complete(&mut self, ui: &AppWindow) {
-        self.queue.active = None;
-        self.queue.finished += 1;
+    fn complete(&mut self, ui: &AppWindow, result: Outcome) {
+        self.queue.finish(result);
         ui.set_progress(self.queue.overall(0.0));
         self.selection(ui);
         self.launch_next(ui);
@@ -678,13 +615,18 @@ impl Controller {
 
     fn failed(&mut self, ui: &AppWindow, id: usize, error: anyhow::Error) {
         if self.runner.cancelled() {
-            self.queue.stats.cancelled += 1;
             self.row(id, None, "Отменено", false);
-            self.complete(ui);
+            self.complete(ui, Outcome::Cancelled);
             return;
         }
-        self.queue.stats.failed += 1;
-        let failure = Failure::classify(&error);
+        let mut failure = Failure::classify(&error);
+        if failure.action == Action::ChangeFormat
+            && self.queue.jobs[id].options.format.is_video()
+            && failure.details.to_lowercase().contains("requested format")
+        {
+            failure.action = Action::ChangeQuality;
+            failure.message = "Выберите другое разрешение"
+        }
         self.row(id, None, failure.message, true);
         ui.set_current_title(failure.message.into());
         ui.set_summary(failure.message.into());
@@ -692,7 +634,7 @@ impl Controller {
         ui.set_task_progress(0.0);
         self.queue.jobs[id].failure = Some(failure);
         self.selected = Some(id);
-        self.complete(ui);
+        self.complete(ui, Outcome::Failed);
     }
 
     fn selection(&self, ui: &AppWindow) {
@@ -706,6 +648,10 @@ impl Controller {
         ui.set_selected_details(
             failure
                 .map(|failure| failure.details.as_str())
+                .or_else(|| {
+                    self.selected
+                        .and_then(|id| self.queue.jobs[id].warning.as_deref())
+                })
                 .unwrap_or_default()
                 .into(),
         );
@@ -714,13 +660,21 @@ impl Controller {
             idle && failure.is_some_and(|f| matches!(f.action, Action::Retry | Action::Restore)),
         );
         ui.set_can_format(idle && failure.is_some_and(|f| f.action == Action::ChangeFormat));
+        ui.set_can_restore(
+            idle && !self.checking && failure.is_some_and(|f| f.action == Action::Restore),
+        );
+        ui.set_can_quality(idle && failure.is_some_and(|f| f.action == Action::ChangeQuality));
+        ui.set_selected_video(
+            self.selected
+                .is_some_and(|id| self.queue.jobs[id].options.format.is_video()),
+        );
         ui.set_can_remove(
             idle && self
                 .selected
                 .is_some_and(|id| self.queue.pending.contains(&id)),
         );
         ui.set_has_errors(idle && self.queue.jobs.iter().any(|job| job.failure.is_some()));
-        ui.set_can_skip(failure.is_some());
+        ui.set_can_skip(idle && failure.is_some());
         ui.set_can_change_folder(
             idle && failure.is_some_and(|failure| failure.action == Action::ChangeFolder),
         );
@@ -754,6 +708,7 @@ impl Controller {
         }
         for &id in &ids {
             self.queue.jobs[id].failure = None;
+            self.queue.jobs[id].outcome = None;
             self.row(id, None, "В очереди", false)
         }
         self.queue.isolated(ids);
@@ -776,28 +731,18 @@ impl Controller {
                 return;
             }
             1 | 2 => {
-                let mut keep = Vec::new();
-                let mut rows = Vec::new();
-                let mut remap = vec![0; self.queue.jobs.len()];
-                let pending: std::collections::HashSet<_> =
-                    self.queue.pending.iter().copied().collect();
-                for (id, j) in self.queue.jobs.drain(..).enumerate() {
-                    if (action == 1 && !pending.contains(&id) && j.failure.is_none())
-                        || (action == 2 && Some(id) == self.selected && pending.contains(&id))
-                    {
-                        continue;
-                    }
-                    remap[id] = keep.len();
-                    keep.push(j);
-                    rows.push(self.model.row_data(id).unwrap());
-                }
-                if action == 2 {
-                    self.queue.pending.retain(|&id| Some(id) != self.selected)
-                }
-                for id in &mut self.queue.pending {
-                    *id = remap[*id]
-                }
-                self.queue.jobs = keep;
+                let remove = if action == 2 {
+                    let Some(id) = self.selected else { return };
+                    Some(id)
+                } else {
+                    None
+                };
+                let rows: Vec<_> = self
+                    .queue
+                    .remove(remove)
+                    .into_iter()
+                    .filter_map(|i| self.model.row_data(i))
+                    .collect();
                 self.model.set_vec(rows);
                 self.selected = None;
                 ui.set_has_pending(!self.queue.pending.is_empty());
@@ -810,13 +755,19 @@ impl Controller {
                     ui.set_task_progress(0.)
                 }
             }
-            3 | 4 => {
+            3..=5 => {
                 if let Some(id) = self.selected {
                     let job = &mut self.queue.jobs[id];
                     job.options.format = match job.options.format {
-                        MediaFormat::Video { quality, .. } => MediaFormat::Video {
-                            quality,
-                            container: if action == 4 {
+                        MediaFormat::Video { quality, container } => MediaFormat::Video {
+                            quality: if action == 5 {
+                                VideoQuality::Best
+                            } else {
+                                quality
+                            },
+                            container: if action == 5 {
+                                container
+                            } else if action == 4 {
                                 VideoContainer::Mkv
                             } else {
                                 VideoContainer::Auto
@@ -824,6 +775,10 @@ impl Controller {
                         },
                         MediaFormat::Audio(_) => MediaFormat::Audio(AudioFormat::Auto),
                     };
+                    if let Some(mut row) = self.model.row_data(id) {
+                        row.media = job.options.format.description().into();
+                        self.model.set_row_data(id, row);
+                    }
                     self.retry_ids(ui, VecDeque::from([id]));
                     return;
                 }
@@ -871,9 +826,18 @@ impl Controller {
     fn handle(&mut self, ui: &AppWindow, event: Event) {
         match event {
             Event::Progress(id, progress) if self.queue.active == Some(id) => match progress {
-                Progress::Metadata { title, duration } => {
+                Progress::Metadata {
+                    title,
+                    duration,
+                    source,
+                    ..
+                } => {
                     if let Some(title) = &title {
                         ui.set_current_title(title.as_str().into());
+                    }
+                    let mut description = self.queue.jobs[id].options.format.description();
+                    if let Some(source) = source {
+                        description = format!("{source} · {description}")
                     }
                     if let Some(duration) =
                         duration.filter(|value| value.is_finite() && *value >= 0.0)
@@ -881,14 +845,11 @@ impl Controller {
                         let seconds = duration as u64;
                         let duration = format!("{:02}:{:02}", seconds / 60, seconds % 60);
                         ui.set_current_duration(duration.as_str().into());
-                        if let Some(mut item) = self.model.row_data(id) {
-                            item.media = format!(
-                                "{} · {duration}",
-                                self.queue.jobs[id].options.format.description()
-                            )
-                            .into();
-                            self.model.set_row_data(id, item);
-                        }
+                        description.push_str(&format!(" · {duration}"));
+                    }
+                    if let Some(mut item) = self.model.row_data(id) {
+                        item.media = description.into();
+                        self.model.set_row_data(id, item);
                     }
                     self.row(id, title, "Скачивание", false);
                     self.selection(ui);
@@ -949,22 +910,14 @@ impl Controller {
                 self.failed(ui, id, error);
             }
             Event::Track(id, Ok(result)) if self.queue.active == Some(id) => {
-                let (path, status) = match result {
-                    Download::Saved(path) => {
-                        self.queue.stats.saved += 1;
-                        (path, "Готово")
+                let (path, status, outcome) = match result {
+                    Download::Saved(p) => (p, "Готово", Outcome::Saved),
+                    Download::WithoutCover(p, details) => {
+                        self.queue.jobs[id].warning = Some(redact(&details));
+                        (p, "Без обложки", Outcome::WithoutCover)
                     }
-                    Download::WithoutCover(path) => {
-                        self.queue.stats.saved += 1;
-                        self.queue.stats.warnings += 1;
-                        (path, "Без обложки")
-                    }
-                    Download::Existing(path) => {
-                        self.queue.stats.existing += 1;
-                        (path, "Уже скачано")
-                    }
+                    Download::Existing(p) => (p, "Уже скачано", Outcome::Existing),
                 };
-                self.queue.seen.insert(self.queue.jobs[id].key());
                 self.queue.jobs[id].result = Some(path.clone());
                 let title = path
                     .file_stem()
@@ -972,15 +925,30 @@ impl Controller {
                 self.row(id, title, status, false);
                 ui.set_task_progress(1.0);
                 ui.set_task_volume("".into());
-                self.complete(ui);
+                self.complete(ui, outcome);
+            }
+            Event::Local(id) if self.queue.active == Some(id) => {
+                if self.queue.stopping {
+                    self.requeue(ui, id)
+                } else if self.runner.cancelled() {
+                    self.failed(ui, id, Problem::Cancelled.into())
+                } else {
+                    self.local_prompt = true;
+                    ui.set_no_list(false);
+                    ui.set_local_prompt(true);
+                    ui.set_can_download_video(false);
+                    ui.set_prompt("Ссылка ведёт в локальную сеть. Продолжить?".into());
+                    self.playlist = Some((id, vec![]));
+                }
             }
             Event::Checked(result) => {
                 self.checking = false;
                 ui.set_can_check(true);
+                self.selection(ui);
                 ui.set_update_status(
                     match result {
                         Ok(v) => format!("Установлена версия {v}"),
-                        Err(err) => format!("Ошибка: {err:#}"),
+                        Err(err) => redact(&format!("Ошибка: {err:#}")),
                     }
                     .into(),
                 );
@@ -989,11 +957,103 @@ impl Controller {
                 ui.set_updating(false);
                 ui.set_can_check(true);
                 self.selection(ui);
-                ui.set_update_status(result.unwrap_or_else(|e| format!("{e:#}")).into());
+                ui.set_update_status(result.unwrap_or_else(|e| redact(&format!("{e:#}"))).into());
             }
             _ => {}
         }
     }
+}
+
+fn run_job(
+    id: usize,
+    job: &Job,
+    locations: &Locations,
+    runner: &Runner,
+    sender: &Sender<Event>,
+) -> Result<Event> {
+    let (link, options) = (&job.link, &job.options);
+    if !job.confirmed && (link.local() || link.resolves_local()) {
+        return Ok(Event::Local(id));
+    }
+    runner.check()?;
+    let _lock = locations.lock(false)?;
+    let tools = locations.resolve();
+    for (path, name) in [
+        (&tools.yt_dlp, "yt-dlp"),
+        (&tools.ffmpeg, "ffmpeg"),
+        (&tools.ffprobe, "ffprobe"),
+        (&tools.deno, "Deno"),
+    ] {
+        if !path.is_file() {
+            return Err(
+                anyhow::anyhow!("Отсутствует {name}: {}", path.display()).context(
+                    if name == "yt-dlp" {
+                        Problem::Downloader
+                    } else {
+                        Problem::MissingTool
+                    },
+                ),
+            );
+        }
+    }
+    let root = locations.data.join("history");
+    let history = crate::history::History {
+        root: &root,
+        folder: &options.folder,
+        format: options.format,
+    };
+    let key = link.key();
+    let stable = link.stable();
+    if stable && let Some(path) = history.lookup(&key) {
+        return Ok(Event::Track(id, Ok(Download::Existing(path))));
+    }
+    let mut info = None;
+    let mut canonical = None;
+    if job.probe {
+        match media::probe(&tools, link, runner) {
+            Ok(media::Probe::Collection(entries)) => {
+                return Ok(Event::Playlist(id, Ok(entries)));
+            }
+            Ok(media::Probe::Single {
+                info: file,
+                identity,
+            }) => {
+                if let Some(path) = identity.as_deref().and_then(|k| history.lookup(k)) {
+                    return Ok(Event::Track(id, Ok(Download::Existing(path))));
+                }
+                canonical = identity;
+                info = Some(file);
+            }
+            Err(e) => return Ok(Event::Playlist(id, Err(e))),
+        }
+    }
+    let result = media::download(
+        &tools,
+        link,
+        options.format,
+        &options.folder,
+        runner,
+        info.as_ref().map(|f| f.path()),
+        |progress| {
+            if let Progress::Metadata {
+                identity: Some(identity),
+                ..
+            } = &progress
+            {
+                canonical = Some(identity.clone())
+            }
+            let _ = sender.send(Event::Progress(id, progress));
+        },
+    );
+    if let Ok(Download::Saved(path) | Download::Existing(path)) = &result {
+        if stable {
+            history.remember(&key, path)
+        }
+        if let Some(canonical) = canonical.filter(|k| k != &key) {
+            history.remember(&canonical, path)
+        }
+    }
+    Ok(Event::Track(id, result))
 }
 
 fn open_folder(path: &Path) -> Result<()> {
@@ -1032,21 +1092,58 @@ mod tests {
         ui.set_can_check(true);
         ui.set_video_mode(true);
         ui.set_format_index(2);
-        ui.set_folder("D:\\Видео".into());
-        for scale_factor in [1., 1.25, 1.5, 2.] {
-            window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
-            for (w, h) in [(720., 460.), (860., 520.)] {
-                window.set_size(slint::LogicalSize::new(w, h));
-                let pixels = window.take_snapshot()?;
-                assert_eq!(pixels.width(), (w * scale_factor) as u32);
-                assert_eq!(pixels.height(), (h * scale_factor) as u32);
-                if scale_factor == 1.
-                    && let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS")
-                {
-                    std::fs::write(
-                        PathBuf::from(output).join(format!("video-{w}.rgba")),
-                        pixels.as_bytes(),
-                    )?;
+        ui.set_folder(format!("D:\\Видео\\{}", "Длинное имя папки".repeat(10)).into());
+        let title: slint::SharedString = "Очень длинное название ролика ".repeat(12).into();
+        let rows = Rc::new(VecModel::from(vec![QueueRow {
+            title: title.clone(),
+            status: "Несовместимый контейнер".into(),
+            media: "YouTube · До 1080p · WebM · 04:32".into(),
+            failed: true,
+        }]));
+        ui.set_rows(rows.into());
+        ui.set_selected_title(title.clone());
+        ui.set_current_title(title);
+        ui.set_selected_video(true);
+        ui.set_queue_caption(
+            "Скачано 1200 · Уже есть 22 · Ошибок 12 · Пропущено 15 · Отменено 2 · Без обложки 12"
+                .into(),
+        );
+        for state in ["video", "busy", "format", "restore", "playlist", "audio"] {
+            let error = matches!(state, "format" | "restore");
+            ui.set_video_mode(state != "audio");
+            ui.set_busy(matches!(state, "busy" | "playlist"));
+            ui.set_stoppable(ui.get_busy());
+            ui.set_task_progress(if ui.get_busy() { 0.58 } else { 0. });
+            ui.set_selected_details(if error { "Ошибка" } else { "" }.into());
+            ui.set_has_errors(error);
+            ui.set_can_skip(error);
+            ui.set_can_format(state == "format");
+            ui.set_can_retry(state == "restore");
+            ui.set_can_restore(state == "restore");
+            ui.set_can_download_video(state == "playlist");
+            ui.set_prompt(
+                if state == "playlist" {
+                    "Найден плейлист · элементов 1200"
+                } else {
+                    ""
+                }
+                .into(),
+            );
+            for scale_factor in [1., 1.25, 1.5, 2.] {
+                window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+                for (w, h) in [(720., 460.), (860., 520.)] {
+                    window.set_size(slint::LogicalSize::new(w, h));
+                    let pixels = window.take_snapshot()?;
+                    assert_eq!(pixels.width(), (w * scale_factor) as u32);
+                    assert_eq!(pixels.height(), (h * scale_factor) as u32);
+                    if scale_factor == 1.
+                        && let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS")
+                    {
+                        std::fs::write(
+                            PathBuf::from(output).join(format!("{state}-{w}.rgba")),
+                            pixels.as_bytes(),
+                        )?;
+                    }
                 }
             }
         }

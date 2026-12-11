@@ -63,8 +63,8 @@ component FormLabel inherits Text {
 }
 
 export component AppWindow inherits Window {
-    title: "YouTube Audio";
-    icon: @image-url("../../app_icon.png");
+    title: "OwnCast";
+    icon: @image-url("../assets/app_icon.png");
     min-width: 720px;
     min-height: 460px;
     preferred-width: 860px;
@@ -97,6 +97,9 @@ export component AppWindow inherits Window {
     in property <bool> local-prompt;
     in property <bool> no-list;
     in property <bool> can-format;
+    in property <bool> can-restore;
+    in property <bool> can-quality;
+    in property <bool> selected-video;
     in property <bool> has-errors;
     in property <bool> can-remove;
     callback poll();
@@ -179,7 +182,7 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding: 12px;
                 spacing: 12px;
-                Text { text: "YouTube Audio " + root.version; color: #ffffff; vertical-alignment: center; }
+                Text { text: "OwnCast " + root.version; color: #ffffff; vertical-alignment: center; }
                 AboutSlint {}
             }
         }
@@ -226,14 +229,14 @@ export component AppWindow inherits Window {
                         border-radius: 9px;
                         background: #ffffff24;
                         Image {
-                            source: @image-url("../../app_icon.png");
+                            source: @image-url("../assets/app_icon.png");
                             width: 28px;
                             height: 28px;
                             image-fit: contain;
                         }
                     }
                     Text {
-                        text: "YouTube\nAudio";
+                        text: "OwnCast";
                         color: #fff7fb;
                         font-weight: 700;
                         font-size: 16px;
@@ -307,7 +310,7 @@ export component AppWindow inherits Window {
                             font-weight: 650;
                             wrap: word-wrap;
                             overflow: elide;
-                            max-height: 34px;
+                            height: 34px;
                         }
                         Text {
                             text: root.summary;
@@ -315,7 +318,7 @@ export component AppWindow inherits Window {
                             font-size: 11px;
                             wrap: word-wrap;
                             overflow: elide;
-                            max-height: 31px;
+                            height: 31px;
                         }
                         if root.task-progress > 0: Rectangle {
                             height: 4px;
@@ -337,7 +340,7 @@ export component AppWindow inherits Window {
                             font-size: 10px;
                             wrap: word-wrap;
                             overflow: elide;
-                            max-height: 28px;
+                            height: 28px;
                         }
                     }
                 }
@@ -410,15 +413,16 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 ActionButton {
+                    min-width: 148px;
                     horizontal-stretch: 1;
                     label: root.has-pending && root.links == ""
-                        ? "↓  Продолжить очередь"
+                        ? "↓  Продолжить"
                         : root.video-mode ? "↓  Скачать видео" : "↓  Скачать музыку";
                     enabled: !root.busy && !root.updating;
                     clicked => { root.start(); }
                 }
                 HorizontalLayout {
-                    horizontal-stretch: 1;
+                    spacing: 4px;
                     alignment: end;
                     if root.has-errors: Button { text: "Повторить ошибки"; clicked => {root.manage(0);} }
                     if !root.busy && root.rows.length > 0: Button { text: "Очистить"; accessible-label: "Очистить завершённые"; enabled: !root.updating; clicked => {root.manage(1);} }
@@ -439,6 +443,7 @@ export component AppWindow inherits Window {
                     padding: 1px;
                     HorizontalLayout {
                         min-height: 40px;
+                        spacing: 10px;
                         padding-left: 11px;
                         padding-right: 11px;
                         Text {
@@ -446,10 +451,12 @@ export component AppWindow inherits Window {
                             color: #f3f6fa;
                             font-weight: 650;
                             vertical-alignment: center;
-                            horizontal-stretch: 1;
                         }
                         Text {
                             overflow: elide;
+                            wrap: word-wrap;
+                            horizontal-alignment: right;
+                            horizontal-stretch: 1;
                             text: root.rows.length == 0 ? "Очередь пуста" : root.queue-caption;
                             color: #bac6d9;
                             font-size: 12px;
@@ -511,10 +518,12 @@ export component AppWindow inherits Window {
                     }
                     if root.can-remove: Button {text: "Удалить из очереди"; clicked => {root.manage(2);} }
                     if root.selected-details != "" && root.prompt == "": HorizontalLayout {
-                        if root.can-format: Button {text:"Авто"; clicked => {root.manage(3);} }
-                        if root.can-format: Button {text:"MKV"; clicked => {root.manage(4);} }
                         padding: 6px;
                         spacing: 6px;
+                        if root.can-format: Button {text:"Авто"; clicked => {root.manage(3);} }
+                        if root.can-format && root.selected-video: Button {text:"MKV"; clicked => {root.manage(4);} }
+                        if root.can-restore: Button {text:"Восстановить"; clicked => {updates-panel.show(); root.install-update(true);} }
+                        if root.can-quality: Button {text:"Лучшее доступное"; clicked => {root.manage(5);} }
                         if root.can-retry: Button { text: "Повторить"; clicked => { root.retry(); } }
                         if root.can-change-folder: Button { text: "Другая папка"; clicked => { root.change-folder(); } }
                         if root.can-skip: Button { text: "Пропустить"; clicked => { root.skip(); } }

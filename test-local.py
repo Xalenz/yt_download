@@ -18,11 +18,18 @@ def main():
                 "-f", "lavfi", "-i", "anullsrc", "-t", "1", "-c:v", video,
                 "-c:a", audio, Path(folder) / f"test.{ext}",
             ], check=True)
+        for output, streams in [("video.mp4", ["-an"]), ("audio.m4a", ["-vn"]),
+                                ("large.mp4", ["-an", "-vf", "scale=960:720", "-c:v", "libx264"])]:
+            subprocess.run([
+                ffmpeg, "-loglevel", "error", "-i", Path(folder) / "test.mp4", *streams,
+                Path(folder) / output,
+            ], check=True)
+        (Path(folder) / "broken.jpg").write_bytes(b"not a jpeg")
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                env = dict(os.environ, LOCAL_MEDIA_TEST_URL=f"http://127.0.0.1:{server.server_port}")
+                env = dict(os.environ, NO_PROXY="127.0.0.1,localhost,::1", LOCAL_MEDIA_TEST_URL=f"http://127.0.0.1:{server.server_port}")
                 return subprocess.run([
                     "cargo", "test", "--release", "--locked", "--offline", "--",
                     "--include-ignored", "--skip", "downloads_audio_and_video_to_separate_folders",

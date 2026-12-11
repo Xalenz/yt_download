@@ -22,11 +22,22 @@ pub struct Locations {
     bundled: PathBuf,
 }
 
+fn data_directory(root: &Path) -> PathBuf {
+    let owncast = root.join("OwnCast");
+    let previous = root.join("YouTube Audio");
+    // Upgrades keep using the existing profile, including its settings and tool lock.
+    if !owncast.exists() && previous.is_dir() {
+        previous
+    } else {
+        owncast
+    }
+}
+
 impl Locations {
     pub fn new() -> Result<Self> {
-        let data = dirs::data_local_dir()
-            .context("Не удалось определить папку данных пользователя")?
-            .join("YouTube Audio");
+        let root =
+            dirs::data_local_dir().context("Не удалось определить папку данных пользователя")?;
+        let data = data_directory(&root);
         let bundled = env::current_exe()?
             .parent()
             .context("Не удалось определить папку программы")?
@@ -106,6 +117,53 @@ pub fn tool_file(root: &Path, name: &str) -> PathBuf {
     path
 }
 
+#[derive(Debug)]
+pub struct ProcessFailure {
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+impl std::fmt::Display for ProcessFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n{}", self.status, self.stderr)
+    }
+}
+impl std::error::Error for ProcessFailure {}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Problem {
+    Folder,
+    MissingTool,
+    Downloader,
+    Process,
+    Resolution,
+    Container,
+    InvalidMedia,
+    Timeout,
+    Cancelled,
+}
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Folder => "Ошибка записи в папку загрузок",
+            Self::MissingTool => "Не удалось запустить инструмент",
+            Self::Downloader => "Восстановите yt-dlp",
+            Self::Process => "Не удалось запустить процесс",
+            Self::Resolution => "Нет подходящего разрешения",
+            Self::Container => "Контейнер несовместим с потоками",
+            Self::InvalidMedia => "Некорректный результат загрузки",
+            Self::Timeout => "Превышено время ожидания инструмента",
+            Self::Cancelled => "Отменено",
+        })
+    }
+}
+impl std::error::Error for Problem {}
+pub fn yt_dlp(path: &Path) -> Command {
+    let mut cmd = command(path);
+    cmd.args(["--ignore-config", "--no-plugin-dirs"]);
+    cmd
+}
+
 pub fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null());
@@ -139,7 +197,7 @@ impl Runner {
     }
     pub fn check(&self) -> Result<()> {
         if self.cancelled() {
-            bail!("Отменено")
+            bail!(Problem::Cancelled)
         }
         Ok(())
     }
@@ -173,11 +231,20 @@ impl Runner {
                     "Не удалось запустить {}",
                     cmd.get_program().to_string_lossy()
                 )
-            })?;
-        let (tx, rx) = mpsc::sync_channel(32);
+            })
+            .context(
+                if Path::new(cmd.get_program()).file_stem() == Some(std::ffi::OsStr::new("yt-dlp"))
+                {
+                    Problem::Downloader
+                } else {
+                    Problem::Process
+                },
+            )?;
+        let (tx, rx) = mpsc::sync_channel(4);
         fn reader(
             pipe: impl Read + Send + 'static,
             stderr: bool,
+            limit: u64,
             tx: mpsc::SyncSender<std::io::Result<(bool, String)>>,
         ) {
             thread::spawn(move || {
@@ -185,12 +252,10 @@ impl Runner {
                 let mut buf = Vec::new();
                 loop {
                     buf.clear();
-                    let result = (&mut input)
-                        .take(1024 * 1024 + 1)
-                        .read_until(b'\n', &mut buf);
+                    let result = (&mut input).take(limit + 1).read_until(b'\n', &mut buf);
                     let item = match result {
                         Ok(0) => break,
-                        Ok(n) if n <= 1024 * 1024 => {
+                        Ok(n) if n as u64 <= limit => {
                             Ok((stderr, String::from_utf8_lossy(&buf).trim_end().to_owned()))
                         }
                         Ok(_) => Err(std::io::Error::other("Слишком длинная строка ответа")),
@@ -203,20 +268,29 @@ impl Runner {
                 }
             });
         }
-        reader(child.stdout.take().unwrap(), false, tx.clone());
-        reader(child.stderr.take().unwrap(), true, tx);
+        reader(
+            child.stdout.take().unwrap(),
+            false,
+            16 * 1024 * 1024,
+            tx.clone(),
+        );
+        reader(child.stderr.take().unwrap(), true, 1024 * 1024, tx);
         let mut last = Instant::now();
+        let mut previous = String::new();
         let mut tail = std::collections::VecDeque::new();
         let result = (|| -> Result<()> {
             loop {
                 self.check()?;
                 if last.elapsed() > timeout {
-                    bail!("Превышено время ожидания инструмента")
+                    bail!(Problem::Timeout)
                 }
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(item) => {
-                        last = Instant::now();
                         let (err, text) = item?;
+                        if !err && text != previous {
+                            last = Instant::now();
+                            previous.clone_from(&text);
+                        }
                         if err {
                             if tail.len() == 16 {
                                 tail.pop_front();
@@ -230,7 +304,10 @@ impl Runner {
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         if let Some(status) = child.try_wait()? {
                             if !status.success() {
-                                bail!("{status}\n{}", tail.make_contiguous().join("\n"))
+                                bail!(ProcessFailure {
+                                    status,
+                                    stderr: tail.make_contiguous().join("\n")
+                                })
                             }
                             return Ok(());
                         }
@@ -239,15 +316,26 @@ impl Runner {
                 }
             }
         })();
-        if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        if result.is_err() && child.try_wait()?.is_none() {
             #[cfg(windows)]
-            if let Some(root) = env::var_os("SystemRoot") {
-                let _ = command(&PathBuf::from(root).join("System32/taskkill.exe"))
-                    .args(["/T", "/F", "/PID", &child.id().to_string()])
-                    .output();
+            let tree = env::var_os("SystemRoot")
+                .and_then(|root| {
+                    command(&PathBuf::from(root).join("System32/taskkill.exe"))
+                        .args(["/T", "/F", "/PID", &child.id().to_string()])
+                        .output()
+                        .ok()
+                })
+                .is_some_and(|out| out.status.success());
+            if child.try_wait()?.is_none() {
+                child.kill().context("Не удалось остановить процесс")?;
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            child
+                .wait()
+                .context("Не удалось дождаться остановки процесса")?;
+            #[cfg(windows)]
+            if !tree {
+                return result.context("Не подтверждена остановка дочерних процессов");
+            }
         }
         result
     }
@@ -280,6 +368,18 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn locates_profile_after_rename() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let current = root.path().join("OwnCast");
+        let previous = root.path().join("YouTube Audio");
+        assert_eq!(data_directory(root.path()), current);
+        fs::create_dir(&previous)?;
+        assert_eq!(data_directory(root.path()), previous);
+        fs::create_dir(&current)?;
+        assert_eq!(data_directory(root.path()), current);
+        Ok(())
+    }
+    #[test]
     fn update_exclusion() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let loc = Locations {
@@ -306,6 +406,30 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn repeated_output_times_out() {
+        if std::env::var_os("YT_TEST_REPEAT").is_some() {
+            for _ in 0..100 {
+                println!("unchanged");
+                thread::sleep(Duration::from_millis(30));
+            }
+            return;
+        }
+        let result = Runner::default().capture(
+            command(&std::env::current_exe().unwrap())
+                .env("YT_TEST_REPEAT", "1")
+                .args([
+                    "--exact",
+                    "tools::tests::repeated_output_times_out",
+                    "--nocapture",
+                ]),
+            Duration::from_millis(350),
+        );
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<Problem>(),
+            Some(Problem::Timeout)
+        ));
+    }
+    #[test]
     fn cancel_running_process() {
         if std::env::var_os("YT_TEST_SLEEP").is_some() {
             thread::sleep(Duration::from_secs(15));
@@ -325,7 +449,7 @@ mod tests {
             Duration::from_secs(5),
         );
         handle.join().unwrap();
-        assert!(result.unwrap_err().to_string().contains("Отменено"));
+        assert!(format!("{:#}", result.unwrap_err()).contains("Отменено"));
     }
     #[test]
     #[ignore = "requires packaged yt-dlp"]
@@ -341,6 +465,19 @@ mod tests {
         fs::write(loc.legacy(), r#"{"yt_dlp":"version-example"}"#)?;
         crate::updates::migrate(&loc)?;
         assert_eq!(loc.resolve().yt_dlp, loc.working());
+        assert!(!loc.legacy().exists());
+        assert!(!old.exists());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(loc.working())?;
+            assert!(crate::updates::install(&loc, true).is_err());
+            drop(locked);
+            assert!(crate::updates::current(&loc).is_ok());
+        }
         fs::write(loc.working(), "bad")?;
         crate::updates::install(&loc, true)?;
         assert_eq!(

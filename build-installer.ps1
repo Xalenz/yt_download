@@ -24,7 +24,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
 & (Join-Path $PSScriptRoot 'prepare-tools.ps1')
 $metadata = & $cargo metadata --no-deps --locked --offline --format-version 1 --manifest-path $manifest | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
-$version = ($metadata.packages | Where-Object name -eq 'youtube-download').version
+$version = ($metadata.packages | Where-Object name -eq 'owncast').version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected package version.' }
+& (Join-Path $PSScriptRoot 'prepare-licenses.ps1') -Cargo $cargo
+
 & $Compiler "/DAppRelease=$version" (Join-Path $PSScriptRoot 'installer.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }

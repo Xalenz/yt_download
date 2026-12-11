@@ -16,6 +16,37 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn load(path: &Path) -> (Self, Option<String>) {
+        match crate::tools::read_json(path) {
+            Ok(value) => (value, None),
+            Err(error) => {
+                let backup = path.with_extension(format!(
+                    "{}.bak",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                let warning = match std::fs::copy(path, backup) {
+                    Ok(_) => format!("Часть настроек сброшена: {error}"),
+                    Err(_) => "Настройки недоступны. Резервную копию создать не удалось".into(),
+                };
+                let mut settings = Self::default();
+                if let Ok(serde_json::Value::Object(fields)) = crate::tools::read_json(path) {
+                    // Recover each field independently when upgrading from an unknown schema.
+                    for (name, value) in fields {
+                        let mut merged = serde_json::to_value(&settings).unwrap_or_default();
+                        merged[name] = value;
+                        if let Ok(next) = serde_json::from_value(merged) {
+                            settings = next
+                        }
+                    }
+                }
+                (settings, Some(warning))
+            }
+        }
+    }
+
     pub fn folder(&self, video: bool) -> &Path {
         if video {
             &self.video_folder
@@ -94,6 +125,21 @@ fn normalized(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_or_unknown_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"container":"Future","video_mode":true,"video_quality":"P720"}"#,
+        )
+        .unwrap();
+        let (s, w) = Settings::load(&file);
+        assert!(w.is_some() && s.video_mode && s.video_quality == VideoQuality::P720);
+        std::fs::write(&file, b"{").unwrap();
+        assert!(Settings::load(&file).1.is_some());
+        assert!(Settings::load(dir.path()).1.is_some());
+    }
     #[test]
     fn old_settings() {
         let s: Settings =

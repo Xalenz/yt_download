@@ -1,13 +1,11 @@
 use std::{fs, path::Path, time::Duration};
 
-use crate::tools::{Locations, Runner, command};
+use crate::tools::{Locations, Runner, yt_dlp};
 use anyhow::{Context, Result, ensure};
 
 pub fn version(file: &Path) -> Result<String> {
-    let output = Runner::default().capture(
-        command(file).args(["--ignore-config", "--no-plugin-dirs", "--version"]),
-        Duration::from_secs(20),
-    )?;
+    let output =
+        Runner::default().capture(yt_dlp(file).arg("--version"), Duration::from_secs(20))?;
     let version = output.trim();
     ensure!(
         !version.is_empty() && version.len() <= 100 && !version.contains('\n'),
@@ -54,7 +52,18 @@ pub fn migrate(locations: &Locations) -> Result<()> {
     }) {
         let source = crate::tools::tool_file(&locations.data.join("tools").join(name), "yt-dlp");
         if source.is_file() {
+            let dir = source
+                .parent()
+                .context("Не найдена папка предыдущей версии")?;
+            if !dir.symlink_metadata()?.is_dir() || !source.symlink_metadata()?.is_file() {
+                return Ok(());
+            }
             replace(&source, &locations.working())?;
+            // Remove only the migrated copy, never unrelated files in a legacy directory.
+            if fs::remove_file(&source).is_ok() {
+                let _ = fs::remove_dir(dir);
+                let _ = fs::remove_file(locations.legacy());
+            }
         }
     }
     Ok(())
@@ -71,13 +80,7 @@ pub fn install(locations: &Locations, restore: bool) -> Result<String> {
     }
     let before = version(&target).context("Восстановите комплектную версию")?;
     let result = Runner::default().capture(
-        command(&target).args([
-            "--ignore-config",
-            "--no-plugin-dirs",
-            "--socket-timeout",
-            "15",
-            "-U",
-        ]),
+        yt_dlp(&target).args(["--socket-timeout", "15", "-U"]),
         Duration::from_secs(180),
     );
     let after =

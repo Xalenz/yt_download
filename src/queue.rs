@@ -1,4 +1,7 @@
-use crate::media::{Link, MediaFormat};
+use crate::{
+    media::{Link, MediaFormat, PlaylistEntry},
+    tools::Problem,
+};
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
@@ -9,35 +12,56 @@ pub struct DownloadOptions {
     pub folder: PathBuf,
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub link: Link,
     pub probe: bool,
+    pub outcome: Option<Outcome>,
     pub confirmed: bool,
     pub result: Option<PathBuf>,
+    pub warning: Option<String>,
     pub options: DownloadOptions,
     pub failure: Option<Failure>,
 }
 
+#[derive(Clone)]
 pub struct Failure {
     pub message: &'static str,
     pub details: String,
     pub action: Action,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Retry,
     Skip,
     ChangeFolder,
     ChangeFormat,
+    ChangeQuality,
     Restore,
 }
 
 impl Failure {
     pub fn classify(error: &anyhow::Error) -> Self {
-        let details = redact(&format!("{error:#}"));
-        let lower = details.to_lowercase();
-        let (message, action) = if error.chain().any(|cause| {
+        let raw = format!("{error:#}");
+        let lower = raw.to_lowercase();
+        let (message, action) = if let Some(problem) = error.downcast_ref::<Problem>() {
+            match problem {
+                Problem::Downloader => ("Восстановите yt-dlp", Action::Restore),
+                Problem::Process | Problem::MissingTool => {
+                    ("Проверьте комплект инструментов", Action::Retry)
+                }
+                Problem::Folder => (
+                    "Не удалось записать файл в папку загрузок",
+                    Action::ChangeFolder,
+                ),
+                Problem::Resolution => ("Выберите другое разрешение", Action::ChangeQuality),
+                Problem::Container => ("Контейнер несовместим с потоками", Action::ChangeFormat),
+                Problem::InvalidMedia => ("Получен некорректный файл", Action::Retry),
+                Problem::Timeout => ("Истекло время ожидания", Action::Retry),
+                Problem::Cancelled => ("Отменено", Action::Skip),
+            }
+        } else if error.chain().any(|cause| {
             cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
                 matches!(
                     io.kind(),
@@ -46,7 +70,6 @@ impl Failure {
             })
         }) || lower.contains("permission denied")
             || lower.contains("no space left")
-            || lower.contains("папка загрузок:")
         {
             (
                 "Не удалось записать файл в папку загрузок",
@@ -67,10 +90,6 @@ impl Failure {
         .any(|v| lower.contains(v))
         {
             ("Выберите другой формат", Action::ChangeFormat)
-        } else if lower.contains("yt-dlp.exe")
-            && (lower.contains("не удалось запустить") || lower.contains("отсутствует"))
-        {
-            ("Восстановите yt-dlp", Action::Restore)
         } else if [
             "private video",
             "video unavailable",
@@ -101,20 +120,42 @@ impl Failure {
         };
         Self {
             message,
-            details,
+            details: redact(&raw),
             action,
         }
     }
 }
 
-fn redact(text: &str) -> String {
+pub fn redact(text: &str) -> String {
     text.lines()
         .take(24)
         .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "authorization",
+                "cookie",
+                "bearer ",
+                "token",
+                "password",
+                "secret",
+                "api-key",
+                "api_key",
+                "signature=",
+                "sessionid",
+                "--proxy",
+                "x-auth",
+            ]
+            .iter()
+            .any(|name| lower.contains(name))
+            {
+                return "[закрытые данные скрыты]".to_owned();
+            }
             line.split_whitespace()
                 .map(|word| {
-                    if word.contains("://") {
-                        word.split(['?', '#']).next().unwrap_or("")
+                    if word.contains("://") || word.starts_with("www.") {
+                        "[ссылка]"
+                    } else if word.contains('?') || word.contains('=') {
+                        "[параметры]"
                     } else {
                         word
                     }
@@ -124,6 +165,16 @@ fn redact(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Saved,
+    Existing,
+    WithoutCover,
+    Failed,
+    Skipped,
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -161,11 +212,105 @@ pub struct Queue {
     pub stopping: bool,
     pub finished: usize,
     pub total: usize,
-    pub stats: Stats,
     pub paused: VecDeque<usize>,
-    pub seen: HashSet<(String, DownloadOptions)>,
 }
 impl Queue {
+    pub fn stats(&self) -> Stats {
+        let mut stats = Stats::default();
+        for result in self.jobs.iter().filter_map(|j| j.outcome) {
+            match result {
+                Outcome::Saved => stats.saved += 1,
+                Outcome::WithoutCover => {
+                    stats.saved += 1;
+                    stats.warnings += 1
+                }
+                Outcome::Existing => stats.existing += 1,
+                Outcome::Failed => stats.failed += 1,
+                Outcome::Cancelled => stats.cancelled += 1,
+                Outcome::Skipped => stats.skipped += 1,
+            }
+        }
+        stats
+    }
+    pub fn next(&mut self) -> Option<usize> {
+        self.active = if self.stopping {
+            None
+        } else {
+            self.pending.pop_front()
+        };
+        if self.active.is_none() {
+            self.pending.append(&mut self.paused)
+        }
+        self.active
+    }
+    pub fn finish(&mut self, result: Outcome) {
+        let id = self.active.take().expect("active job");
+        self.jobs[id].outcome = Some(result);
+        self.finished += 1;
+    }
+    pub fn push(&mut self, link: Link, options: DownloadOptions, probe: bool) -> usize {
+        let id = self.jobs.len();
+        self.jobs.push(Job {
+            probe,
+            link,
+            options,
+            confirmed: false,
+            result: None,
+            warning: None,
+            failure: None,
+            outcome: None,
+        });
+        id
+    }
+    pub fn expand(&mut self, id: usize, entries: Vec<PlaylistEntry>) -> Vec<(usize, String)> {
+        let options = self.jobs[id].options.clone();
+        let mut seen = self.pending_keys();
+        seen.extend(
+            self.jobs
+                .iter()
+                .filter(|j| j.result.as_ref().is_some_and(|p| p.is_file()))
+                .map(Job::key),
+        );
+        let mut added = Vec::new();
+        for entry in entries {
+            if seen.insert((entry.link.key(), options.clone())) {
+                let i = self.push(entry.link, options.clone(), entry.nested);
+                added.push((i, entry.title));
+            }
+        }
+        self.total = self.total.saturating_sub(1) + added.len();
+        for (id, _) in added.iter().rev() {
+            self.pending.push_front(*id)
+        }
+        added
+    }
+    pub fn remove(&mut self, selected: Option<usize>) -> Vec<usize> {
+        let mut keep = Vec::new();
+        let mut remap = vec![0; self.jobs.len()];
+        let pending: HashSet<_> = self.pending.iter().copied().collect();
+        for (i, j) in self.jobs.iter().enumerate() {
+            let remove = match selected {
+                None => !pending.contains(&i) && j.failure.is_none(),
+                Some(id) => id == i && pending.contains(&id),
+            };
+            if !remove {
+                remap[i] = keep.len();
+                keep.push(i)
+            }
+        }
+        self.pending.retain(|i| Some(*i) != selected);
+        for i in &mut self.pending {
+            *i = remap[*i]
+        }
+        let mut ids = keep.iter().copied().peekable();
+        let mut i = 0;
+        self.jobs.retain(|_| {
+            let retain = ids.next_if_eq(&i).is_some();
+            i += 1;
+            retain
+        });
+        keep
+    }
     pub fn pending_keys(&self) -> HashSet<(String, DownloadOptions)> {
         self.pending
             .iter()
@@ -177,8 +322,6 @@ impl Queue {
         self.stopping = false;
         self.finished = 0;
         self.total = self.pending.len();
-        self.stats = Stats::default();
-        self.seen.clear();
     }
     pub fn isolated(&mut self, ids: VecDeque<usize>) {
         self.paused = std::mem::replace(&mut self.pending, ids);
@@ -210,7 +353,67 @@ mod tests {
         assert_eq!(q.overall(0.), 1.);
     }
     #[test]
+    fn large_mixed_queue_resume_and_remove() {
+        use crate::media::{AudioFormat, VideoContainer, VideoQuality};
+        let mut q = Queue::default();
+        let link = Link::parse("https://example.org/album").unwrap();
+        let mut options = DownloadOptions {
+            format: MediaFormat::Audio(AudioFormat::Auto),
+            folder: PathBuf::from("music"),
+        };
+        let album = q.push(link.clone(), options.clone(), true);
+        options.format = MediaFormat::Video {
+            quality: VideoQuality::P480,
+            container: VideoContainer::Mp4,
+        };
+        let video = q.push(link, options, false);
+        q.pending.extend([album, video]);
+        q.resume();
+        assert_eq!(q.next(), Some(album));
+        let entries = (1..=1200)
+            .map(|n| PlaylistEntry {
+                link: Link::parse(&format!("https://example.org/v/{n}")).unwrap(),
+                title: n.to_string(),
+                nested: false,
+            })
+            .collect();
+        assert_eq!(q.expand(album, entries).len(), 1200);
+        let first = q.next().unwrap();
+        assert!(!q.jobs[first].options.format.is_video());
+        q.finish(Outcome::Failed);
+        q.stopping = true;
+        assert_eq!(q.next(), None);
+        q.jobs[first].outcome = Some(Outcome::Skipped);
+        q.resume();
+        assert_eq!(q.stats().skipped, 1);
+        assert_eq!(q.stats().failed, 0);
+        q.remove(Some(video));
+        assert_eq!(q.pending.len(), 1199);
+        assert!(q.pending.iter().all(|&id| id < q.jobs.len()));
+    }
+    #[test]
+    fn secrets_and_typed_errors() {
+        for text in [
+            "Authorization: Basic abc",
+            "Cookie: abc",
+            "token=abc",
+            "https://user:abc@example.com/abc",
+        ] {
+            assert!(!redact(text).contains("abc"))
+        }
+        let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context(Problem::Downloader);
+        assert!(Failure::classify(&err).action == Action::Restore);
+    }
+    #[test]
     fn error_details() {
+        for kind in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let error = std::io::Error::from(kind);
+            assert!(Failure::classify(&error.into()).action == Action::ChangeFolder);
+        }
         let e = Failure::classify(&anyhow::anyhow!(
             "Unsupported URL: https://example.org/x?token=secret"
         ));
