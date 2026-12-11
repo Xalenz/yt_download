@@ -65,6 +65,7 @@ pub fn run() -> Result<()> {
             .filter(|path| path != &settings.folder)
             .unwrap_or_else(|| settings.folder.join("OwnCast Video"));
     }
+    ui.set_english(settings.english);
     settings.show_mode(&ui);
     if let Some(warning) = warning {
         ui.set_summary(warning.into());
@@ -122,7 +123,6 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
         if let Some(ui) = weak.upgrade() {
             let mut controller = controller.borrow_mut();
             if controller.settings.video_mode != video {
-                controller.remember_visible_folder(&ui);
                 controller.settings.video_mode = video;
                 controller.settings.show_mode(&ui);
                 controller.save_settings(&ui);
@@ -149,65 +149,59 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
             controller.save_settings(&ui);
         }
     });
-    for (change, bind_callback) in [
-        (
-            false,
-            AppWindow::on_choose_folder as fn(&AppWindow, Box<dyn Fn()>),
-        ),
-        (
-            true,
-            AppWindow::on_change_folder as fn(&AppWindow, Box<dyn Fn()>),
-        ),
-    ] {
-        let weak = ui.as_weak();
-        let controller = state.clone();
-        bind_callback(
-            ui,
-            Box::new(move || {
-                let controller = controller.clone();
-                let weak = weak.clone();
-                let Some(ui) = weak.upgrade() else { return };
-                let (retry, video, initial) = {
-                    let controller = controller.borrow();
-                    if change {
-                        let Some(id) = controller.selected else {
-                            return;
-                        };
-                        let options = &controller.queue.jobs[id].options;
-                        (Some(id), options.format.is_video(), options.folder.clone())
-                    } else {
-                        (
-                            None,
-                            controller.settings.video_mode,
-                            PathBuf::from(ui.get_folder().trim()),
-                        )
-                    }
-                };
-                let _ = slint::spawn_local(async move {
-                    let result = rfd::AsyncFileDialog::new()
-                        .set_directory(initial)
-                        .pick_folder()
-                        .await;
-                    if let (Some(folder), Some(ui)) = (result, weak.upgrade()) {
-                        let mut controller = controller.borrow_mut();
-                        let path = folder.path().to_owned();
-                        if !controller.settings.valid_folder(video, &path) {
-                            ui.set_summary("Выберите отдельную папку для этого режима".into());
-                            return;
-                        }
-                        if controller.settings.video_mode == video {
-                            ui.set_folder(path.to_string_lossy().as_ref().into());
-                        }
-                        controller.settings.set_folder(video, path.clone());
-                        controller.save_settings(&ui);
-                        if let Some(id) = retry {
-                            controller.retry(&ui, id, Some(path));
-                        }
-                    }
-                });
-            }),
+    ui.on_translate(|value| crate::language::english(&value).into());
+    let weak = ui.as_weak();
+    let controller = state.clone();
+    ui.on_language_changed(move |english| {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_english(english);
+            let mut c = controller.borrow_mut();
+            c.settings.english = english;
+            c.save_settings(&ui);
+        }
+    });
+    let weak = ui.as_weak();
+    let controller = state.clone();
+    let choose = move |video: bool, retry: Option<usize>, initial: PathBuf| {
+        let controller = controller.clone();
+        let weak = weak.clone();
+        let _ = slint::spawn_local(async move {
+            let result = rfd::AsyncFileDialog::new()
+                .set_directory(initial)
+                .pick_folder()
+                .await;
+            if let (Some(folder), Some(ui)) = (result, weak.upgrade()) {
+                let mut controller = controller.borrow_mut();
+                let path = folder.path().to_owned();
+                if !controller.settings.valid_folder(video, &path) {
+                    ui.set_summary("Выберите отдельную папку для этого режима".into());
+                    return;
+                }
+                controller.settings.set_folder(video, path.clone());
+                controller.save_settings(&ui);
+                if let Some(id) = retry {
+                    controller.retry(&ui, id, Some(path));
+                }
+            }
+        });
+    };
+    let pick = choose.clone();
+    let controller = state.clone();
+    ui.on_choose_folder(move |video| {
+        pick(
+            video,
+            None,
+            controller.borrow().settings.folder(video).to_owned(),
         );
-    }
+    });
+    let controller = state.clone();
+    ui.on_change_folder(move || {
+        let c = controller.borrow();
+        if let Some(id) = c.selected {
+            let options = &c.queue.jobs[id].options;
+            choose(options.format.is_video(), Some(id), options.folder.clone());
+        }
+    });
     let weak = ui.as_weak();
     let controller = state.clone();
     ui.on_open_folder(move || {
@@ -224,7 +218,7 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
                         .parent()
                         .map(Path::to_owned)
                 })
-                .unwrap_or_else(|| PathBuf::from(ui.get_folder().as_str()));
+                .unwrap_or_else(|| c.settings.folder(c.settings.video_mode).to_owned());
             if let Err(error) = open_folder(&path) {
                 ui.set_summary(format!("Не удалось открыть папку: {error}").into());
             }
@@ -260,7 +254,13 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
             {
                 controller.queue.jobs[id].outcome = Some(Outcome::Skipped);
                 if controller.queue.active.is_none() {
-                    ui.set_queue_caption(controller.queue.stats().summary().into())
+                    let stats = controller.queue.stats();
+                    ui.set_full_stats(stats.summary().into());
+                    ui.set_queue_caption(stats.caption().into());
+                    ui.set_error_count(stats.failed as i32);
+                    if stats.failed == 0 && controller.queue.pending.is_empty() {
+                        ui.set_summary("Очередь завершена".into())
+                    }
                 }
                 controller.row(id, None, "Пропущено", false);
                 controller.selection(&ui);
@@ -347,8 +347,7 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
                 ui.set_summary("Дождитесь завершения обновления".into());
                 return CloseRequestResponse::KeepWindowShown;
             }
-            let mut controller = controller.borrow_mut();
-            controller.remember_visible_folder(&ui);
+            let controller = controller.borrow();
             controller.save_timer.stop();
             controller.flush(&ui);
         }
@@ -357,18 +356,6 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
 }
 
 impl Controller {
-    fn remember_visible_folder(&mut self, ui: &AppWindow) -> bool {
-        let video = self.settings.video_mode;
-        let path = PathBuf::from(ui.get_folder().trim());
-        if path.as_path() == self.settings.folder(video)
-            || !self.settings.valid_folder(video, &path)
-        {
-            return false;
-        }
-        self.settings.set_folder(video, path);
-        true
-    }
-
     fn save_settings(&self, ui: &AppWindow) {
         let weak = ui.as_weak();
         let settings = self.settings.clone();
@@ -400,7 +387,7 @@ impl Controller {
         let raw_links = ui.get_links();
         let options = DownloadOptions {
             format: self.settings.media(),
-            folder: PathBuf::from(ui.get_folder().trim()),
+            folder: self.settings.folder(self.settings.video_mode).to_owned(),
         };
         if !raw_links.trim().is_empty()
             && !self
@@ -434,9 +421,6 @@ impl Controller {
             return;
         }
         ui.set_links(invalid.join("\n").into());
-        if self.remember_visible_folder(ui) {
-            self.save_settings(ui);
-        }
         self.resume(ui);
     }
 
@@ -485,8 +469,9 @@ impl Controller {
             ui.set_stoppable(false);
             ui.set_has_pending(!self.queue.pending.is_empty());
             let totals = self.queue.stats();
-            let stats = totals.summary();
-            ui.set_queue_caption(stats.clone().into());
+            ui.set_full_stats(totals.summary().into());
+            ui.set_queue_caption(totals.caption().into());
+            ui.set_error_count(totals.failed as i32);
             if self.queue.pending.is_empty() {
                 ui.set_progress(1.0);
                 ui.set_summary(
@@ -510,7 +495,12 @@ impl Controller {
         ui.set_current_duration("".into());
         ui.set_task_volume("".into());
         ui.set_task_progress(0.0);
-        ui.set_queue_caption(format!("{} из {}", self.queue.finished + 1, self.queue.total).into());
+        let stats = self.queue.stats();
+        ui.set_full_stats(stats.summary().into());
+        ui.set_error_count(stats.failed as i32);
+        ui.set_queue_caption(
+            format!("Обработано {} из {}", self.queue.finished, self.queue.total).into(),
+        );
         ui.set_progress(self.queue.overall(0.0));
         self.selection(ui);
         let job = &self.queue.jobs[id];
@@ -520,7 +510,7 @@ impl Controller {
         } else {
             "Получение данных"
         };
-        ui.set_current_title(status.into());
+        ui.set_current_title("".into());
         self.row(id, None, status, false);
         ui.set_summary(status.into());
         let (locations, sender) = (self.locations.clone(), self.sender.clone());
@@ -633,7 +623,7 @@ impl Controller {
         ui.set_task_volume("".into());
         ui.set_task_progress(0.0);
         self.queue.jobs[id].failure = Some(failure);
-        self.selected = Some(id);
+        self.selected.get_or_insert(id);
         self.complete(ui, Outcome::Failed);
     }
 
@@ -745,6 +735,9 @@ impl Controller {
                     .collect();
                 self.model.set_vec(rows);
                 self.selected = None;
+                let stats = self.queue.stats();
+                ui.set_full_stats(stats.summary().into());
+                ui.set_error_count(stats.failed as i32);
                 ui.set_has_pending(!self.queue.pending.is_empty());
                 ui.set_queue_caption(format!("В очереди: {}", self.queue.pending.len()).into());
                 if self.queue.jobs.is_empty() {
@@ -1092,57 +1085,106 @@ mod tests {
         ui.set_can_check(true);
         ui.set_video_mode(true);
         ui.set_format_index(2);
-        ui.set_folder(format!("D:\\Видео\\{}", "Длинное имя папки".repeat(10)).into());
         let title: slint::SharedString = "Очень длинное название ролика ".repeat(12).into();
-        let rows = Rc::new(VecModel::from(vec![QueueRow {
-            title: title.clone(),
-            status: "Несовместимый контейнер".into(),
-            media: "YouTube · До 1080p · WebM · 04:32".into(),
-            failed: true,
-        }]));
+        let rows = Rc::new(VecModel::from(vec![
+            QueueRow {
+                title: title.clone(),
+                status: "Несовместимый контейнер".into(),
+                media: "YouTube · До 1080p · WebM · 04:32".into(),
+                failed: true,
+            },
+            QueueRow {
+                title: "Short title".into(),
+                media: "Vimeo · MP4".into(),
+                status: "Готово".into(),
+                failed: false,
+            },
+        ]));
+        for n in 3..=8 {
+            rows.push(QueueRow {
+                title: format!("Item {n}").into(),
+                status: "В очереди".into(),
+                media: "MP4".into(),
+                failed: false,
+            });
+        }
         ui.set_rows(rows.into());
         ui.set_selected_title(title.clone());
         ui.set_current_title(title);
         ui.set_selected_video(true);
-        ui.set_queue_caption(
+        ui.set_queue_caption("Скачано 1200".into());
+        ui.set_error_count(12);
+        ui.set_full_stats(
             "Скачано 1200 · Уже есть 22 · Ошибок 12 · Пропущено 15 · Отменено 2 · Без обложки 12"
                 .into(),
         );
-        for state in ["video", "busy", "format", "restore", "playlist", "audio"] {
-            let error = matches!(state, "format" | "restore");
-            ui.set_video_mode(state != "audio");
-            ui.set_busy(matches!(state, "busy" | "playlist"));
-            ui.set_stoppable(ui.get_busy());
-            ui.set_task_progress(if ui.get_busy() { 0.58 } else { 0. });
-            ui.set_selected_details(if error { "Ошибка" } else { "" }.into());
-            ui.set_has_errors(error);
-            ui.set_can_skip(error);
-            ui.set_can_format(state == "format");
-            ui.set_can_retry(state == "restore");
-            ui.set_can_restore(state == "restore");
-            ui.set_can_download_video(state == "playlist");
-            ui.set_prompt(
-                if state == "playlist" {
-                    "Найден плейлист · элементов 1200"
-                } else {
-                    ""
-                }
-                .into(),
-            );
-            for scale_factor in [1., 1.25, 1.5, 2.] {
-                window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
-                for (w, h) in [(720., 460.), (860., 520.)] {
-                    window.set_size(slint::LogicalSize::new(w, h));
-                    let pixels = window.take_snapshot()?;
-                    assert_eq!(pixels.width(), (w * scale_factor) as u32);
-                    assert_eq!(pixels.height(), (h * scale_factor) as u32);
-                    if scale_factor == 1.
-                        && let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS")
-                    {
-                        std::fs::write(
-                            PathBuf::from(output).join(format!("{state}-{w}.rgba")),
-                            pixels.as_bytes(),
-                        )?;
+        ui.on_translate(|v| crate::language::english(&v).into());
+        ui.set_selected_row(0);
+        for english in [false, true] {
+            ui.set_english(english);
+            for state in ["video", "busy", "format", "restore", "playlist", "audio"] {
+                let error = matches!(state, "format" | "restore");
+                ui.set_video_mode(state != "audio");
+                ui.set_busy(matches!(state, "busy" | "playlist"));
+                ui.set_summary(
+                    if error {
+                        "Завершено с ошибками"
+                    } else if ui.get_busy() {
+                        "Скачивание"
+                    } else {
+                        "Очередь завершена"
+                    }
+                    .into(),
+                );
+                ui.set_stoppable(ui.get_busy());
+                ui.set_task_progress(if ui.get_busy() { 0.58 } else { 0. });
+                ui.set_selected_details(if error { "Ошибка" } else { "" }.into());
+                ui.set_has_errors(error);
+                ui.set_can_skip(error);
+                ui.set_can_format(state == "format");
+                ui.set_can_retry(state == "restore");
+                ui.set_can_restore(state == "restore");
+                ui.set_can_download_video(state == "playlist");
+                ui.set_prompt(
+                    if state == "playlist" {
+                        "Найден плейлист · элементов 1200"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                );
+                for scale_factor in [1., 1.25, 1.5, 2.] {
+                    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+                    for (w, h) in [(720., 460.), (860., 520.)] {
+                        window.set_size(slint::LogicalSize::new(w, h));
+                        let pixels = window.take_snapshot()?;
+                        // The playlist prompt shares vertical space with the queue.
+                        let visible_rows = if w == 720. || state == "playlist" {
+                            3
+                        } else if error {
+                            5
+                        } else {
+                            6
+                        };
+                        let required =
+                            42. * visible_rows as f32 + if error { 80. - 42. } else { 0. };
+                        assert!(
+                            ui.get_queue_viewport_height() >= required,
+                            "{state}, english={english}, {w}x{h} @ {scale_factor}: queue {} < {required}",
+                            ui.get_queue_viewport_height()
+                        );
+                        assert_eq!(pixels.width(), (w * scale_factor) as u32);
+                        assert_eq!(pixels.height(), (h * scale_factor) as u32);
+                        if (scale_factor == 1.
+                            || (scale_factor == 2. && state == "playlist" && w == 720.))
+                            && let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS")
+                        {
+                            std::fs::write(
+                                PathBuf::from(output)
+                                    .join(format!("{state}-{english}-{}.rgba", pixels.width())),
+                                pixels.as_bytes(),
+                            )?;
+                        }
                     }
                 }
             }

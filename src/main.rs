@@ -3,6 +3,7 @@
 
 mod controller;
 mod history;
+mod language;
 mod media;
 mod queue;
 mod settings;

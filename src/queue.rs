@@ -187,6 +187,10 @@ pub struct Stats {
     pub warnings: usize,
 }
 impl Stats {
+    pub fn caption(&self) -> String {
+        format!("Скачано {}", self.saved)
+    }
+
     pub fn summary(&self) -> String {
         let mut s = format!(
             "Скачано {} · Уже есть {} · Ошибок {}",

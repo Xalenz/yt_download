@@ -13,6 +13,7 @@ pub struct Settings {
     pub video_quality: VideoQuality,
     pub container: VideoContainer,
     pub video_mode: bool,
+    pub english: bool,
 }
 
 impl Settings {
@@ -85,12 +86,6 @@ impl Settings {
                 .iter()
                 .position(|&c| c == self.container)
                 .unwrap_or_default() as i32,
-        );
-        ui.set_folder(
-            self.folder(self.video_mode)
-                .to_string_lossy()
-                .as_ref()
-                .into(),
         );
         let index = match self.media() {
             MediaFormat::Video { quality, .. } => {
