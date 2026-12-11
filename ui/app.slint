@@ -1,0 +1,566 @@
+import { AboutSlint, Button, ComboBox, LineEdit, ListView, TextEdit } from "std-widgets.slint";
+
+export struct QueueRow {
+    title: string,
+    media: string,
+    status: string,
+    failed: bool,
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> navigation;
+    in property <bool> selected;
+    callback clicked();
+    min-height: 36px;
+    border-radius: 10px;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: #ffe4ef;
+    background: navigation
+        ? (selected ? #ffffff38 : hit.has-hover ? #ffffff20 : transparent)
+        : (!enabled ? #703d51 : hit.pressed ? #d95283 : hit.has-hover ? #f789ad : #ef73a0);
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: focus;
+
+    Text {
+        x: root.navigation ? 12px : 0px;
+        width: root.width - self.x;
+        height: root.height;
+        text: root.label;
+        color: root.navigation ? #fff7fb : root.enabled ? #23121b : #e6bed0;
+        font-weight: 650;
+        horizontal-alignment: root.navigation ? left : center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+component FormLabel inherits Text {
+    color: #f3f6fa;
+    font-weight: 650;
+}
+
+export component AppWindow inherits Window {
+    title: "YouTube Audio";
+    icon: @image-url("../../app_icon.png");
+    min-width: 720px;
+    min-height: 460px;
+    preferred-width: 860px;
+    preferred-height: 520px;
+    background: #11151b;
+    default-font-size: 13px;
+
+    in property <[QueueRow]> rows;
+    in-out property <string> links;
+    in-out property <string> folder;
+    in property <int> format-index;
+    in property <bool> video-mode;
+    in property <bool> busy;
+    in property <bool> stoppable;
+    in property <bool> has-pending;
+    in property <string> summary: "Готово к работе";
+    in property <string> current-title;
+    in property <bool> current-video;
+    in property <string> current-duration;
+    in property <float> task-progress;
+    in property <string> task-volume;
+    in property <float> progress;
+    in property <string> queue-caption;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <string> update-status;
+    in property <bool> can-check;
+    in property <string> version;
+    in property <int> container-index;
+    in property <bool> local-prompt;
+    in property <bool> no-list;
+    in property <bool> can-format;
+    in property <bool> has-errors;
+    in property <bool> can-remove;
+    callback poll();
+    callback cancel();
+    callback manage(int);
+    callback container-changed(int);
+    Timer { interval: 60ms; running: root.busy || root.updating || !root.can-check; triggered => { root.poll(); } }
+    in property <bool> updating;
+    in property <string> prompt;
+    in property <bool> can-download-video;
+    in property <int> selected-row: -1;
+    in property <string> selected-title;
+    in property <string> selected-details;
+    in property <bool> can-retry;
+    in property <bool> can-skip;
+    in property <bool> can-change-folder;
+    property <string> hovered-title;
+    property <length> sidebar-width: 176px;
+
+    callback start();
+    callback stop();
+    callback choose-folder();
+    callback open-folder();
+    callback mode-changed(bool);
+    callback format-changed(int);
+    callback select-row(int);
+    callback retry();
+    callback skip();
+    callback change-folder();
+    callback playlist-choice(int);
+    callback install-update(bool);
+    callback copy-details();
+
+    updates-panel := PopupWindow {
+        x: root.width - self.width - 16px;
+        y: 246px;
+        width: 380px;
+        height: 160px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #20252d;
+            border-color: #39414e;
+            border-width: 1px;
+            border-radius: 10px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 7px;
+                Text { text: "Обновление yt-dlp"; color: #f7eef2; font-weight: 650; }
+                Text {
+                    text: root.update-status;
+                    color: #d6deeb;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Button { text: "Проверить и обновить"; enabled: root.can-check && !root.busy; clicked => {root.install-update(false);} }
+                    Button { text: "Восстановить"; accessible-label: "Восстановить комплектную версию"; enabled: root.can-check && !root.busy; clicked => {root.install-update(true);} }
+                }
+                Button {
+                    text: "О программе";
+                    clicked => { updates-panel.close(); about.show(); }
+                }
+            }
+        }
+    }
+
+    about := PopupWindow {
+        x: root.width - self.width - 16px;
+        y: 96px;
+        width: 320px;
+        height: 76px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #20252d;
+            border-color: #39414e;
+            border-width: 1px;
+            border-radius: 10px;
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+                Text { text: "YouTube Audio " + root.version; color: #ffffff; vertical-alignment: center; }
+                AboutSlint {}
+            }
+        }
+    }
+
+    details := PopupWindow {
+        x: root.sidebar-width + 16px;
+        y: root.height - self.height - 56px;
+        width: root.width - root.sidebar-width - 32px;
+        height: 180px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #20252d;
+            border-color: #39414e;
+            border-width: 1px;
+            border-radius: 10px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 7px;
+                Text { text: "Подробности ошибки"; color: #f9f2f5; font-weight: 650; }
+                TextEdit { text: root.selected-details; read-only: true; vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Button { text: "Скопировать"; clicked => { root.copy-details(); } }
+                    Button { text: "Закрыть"; clicked => { details.close(); } }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: root.sidebar-width;
+            background: @linear-gradient(180deg, #64203c 0%, #92294f 100%);
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 9px;
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 9px;
+                        background: #ffffff24;
+                        Image {
+                            source: @image-url("../../app_icon.png");
+                            width: 28px;
+                            height: 28px;
+                            image-fit: contain;
+                        }
+                    }
+                    Text {
+                        text: "YouTube\nAudio";
+                        color: #fff7fb;
+                        font-weight: 700;
+                        font-size: 16px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    ActionButton {
+                        label: "♫   Музыка";
+                        height: 36px;
+                        navigation: true;
+                        selected: !root.video-mode;
+                        clicked => { root.mode-changed(false); }
+                    }
+                    ActionButton {
+                        label: "▷   Видео";
+                        height: 36px;
+                        navigation: true;
+                        selected: root.video-mode;
+                        clicked => { root.mode-changed(true); }
+                    }
+                }
+                Rectangle { height: 6px; }
+                Rectangle {
+                    background: #47152b9e;
+                    border-radius: 12px;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 7px;
+                        Rectangle {
+                            height: 100px;
+                            border-radius: 8px;
+                            background: #5b1934;
+                            clip: true;
+                            if root.has-cover: Image {
+                                source: root.cover;
+                                image-fit: ImageFit.cover;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+                            if !root.has-cover: Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: (root.current-title == "" ? root.video-mode : root.current-video) ? "▷" : "♫";
+                                font-size: 25px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: #e6a2bc;
+                            }
+                            if root.current-duration != "" && root.has-cover: Rectangle {
+                                width: 46px;
+                                height: 20px;
+                                x: parent.width - self.width - 5px;
+                                y: parent.height - self.height - 5px;
+                                border-radius: 4px;
+                                background: #17141dda;
+                                Text {
+                                    text: root.current-duration;
+                                    color: #ffffff;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.current-title == "" ? "Нет активной загрузки" : root.current-title;
+                            color: #fff7fb;
+                            font-weight: 650;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            max-height: 34px;
+                        }
+                        Text {
+                            text: root.summary;
+                            color: #f5cedd;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            max-height: 31px;
+                        }
+                        if root.task-progress > 0: Rectangle {
+                            height: 4px;
+                            border-radius: 2px;
+                            background: #ffffff28;
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                width: parent.width * root.task-progress;
+                                height: parent.height;
+                                border-radius: 2px;
+                                background: #ef73a0;
+                            }
+                        }
+                        if root.task-progress > 0: Text {
+                            text: round(root.task-progress * 100) + "%" +
+                                (root.task-volume == "" ? "" : " · " + root.task-volume);
+                            color: #f5cedd;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                            overflow: elide;
+                            max-height: 28px;
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            horizontal-stretch: 1;
+            FormLabel { text: "Ссылки"; font-size: 16px; }
+            TextEdit {
+                text <=> root.links;
+                placeholder-text: "Вставьте одну или несколько ссылок";
+                min-height: 60px;
+                preferred-height: 78px;
+                max-height: 94px;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 5px;
+                    FormLabel { text: root.video-mode ? "Разрешение" : "Формат"; }
+                    ComboBox {
+                        current-index: root.format-index;
+                        model: root.video-mode
+                            ? ["Лучшее доступное", "До 2160p", "До 1440p", "До 1080p", "До 720p", "До 480p"]
+                            : ["Рекомендованный", "OGG / Opus", "M4A / AAC", "FLAC"];
+                        enabled: !root.busy && !root.updating;
+                        accessible-label: root.video-mode ? "Разрешение" : "Формат";
+                        selected => { root.format-changed(self.current-index); }
+                    }
+                }
+                if root.video-mode: VerticalLayout {
+                    spacing: 5px;
+                    horizontal-stretch: 1;
+                    FormLabel { text: "Формат"; }
+                    ComboBox {
+                        current-index: root.container-index;
+                        model: ["Авто (рекомендуется)", "MKV", "MP4", "WebM"];
+                        enabled: !root.busy && !root.updating;
+                        accessible-label: "Контейнер видео";
+                        selected => {root.container-changed(self.current-index);}
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 5px;
+                    FormLabel { text: root.video-mode ? "Папка для видео" : "Папка для музыки"; }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        LineEdit {
+                            text <=> root.folder;
+                            enabled: !root.busy && !root.updating;
+                            min-width: 116px;
+                            horizontal-stretch: 1;
+                            accessible-label: root.video-mode ? "Папка для видео" : "Папка для музыки";
+                        }
+                        Button {
+                            text: "…";
+                            accessible-label: "Выбрать папку";
+                            enabled: !root.busy && !root.updating;
+                            clicked => { root.choose-folder(); }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    horizontal-stretch: 1;
+                    label: root.has-pending && root.links == ""
+                        ? "↓  Продолжить очередь"
+                        : root.video-mode ? "↓  Скачать видео" : "↓  Скачать музыку";
+                    enabled: !root.busy && !root.updating;
+                    clicked => { root.start(); }
+                }
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    alignment: end;
+                    if root.has-errors: Button { text: "Повторить ошибки"; clicked => {root.manage(0);} }
+                    if !root.busy && root.rows.length > 0: Button { text: "Очистить"; accessible-label: "Очистить завершённые"; enabled: !root.updating; clicked => {root.manage(1);} }
+                    Button {
+                        text: "Обновления";
+                        clicked => { updates-panel.show(); }
+                    }
+                }
+            }
+            Rectangle {
+                background: #20252d;
+                border-color: #37404c;
+                border-width: 1px;
+                border-radius: 12px;
+                clip: true;
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 1px;
+                    HorizontalLayout {
+                        min-height: 40px;
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text {
+                            text: "Очередь";
+                            color: #f3f6fa;
+                            font-weight: 650;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            overflow: elide;
+                            text: root.rows.length == 0 ? "Очередь пуста" : root.queue-caption;
+                            color: #bac6d9;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle { height: 1px; background: #39414e; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for item[index] in root.rows: Rectangle {
+                            height: 46px;
+                            background: root.selected-row == index ? #54273e :
+                                pointer.has-hover ? #2b303a : transparent;
+                            pointer := TouchArea {
+                                clicked => { root.select-row(index); }
+                                changed has-hover => {
+                                    if (self.has-hover) { root.hovered-title = item.title; }
+                                    else if (root.hovered-title == item.title) { root.hovered-title = ""; }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                spacing: 9px;
+                                Text {
+                                    text: "" + (index + 1);
+                                    width: 23px;
+                                    color: #aab4c4;
+                                    vertical-alignment: center;
+                                    font-size: 11px;
+                                }
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: item.title; color: #f1f3f8; font-weight: 650; overflow: elide; }
+                                    Text { text: item.media; color: #b7c0cf; font-size: 11px; overflow: elide; }
+                                }
+                                Text {
+                                    text: item.status;
+                                    color: item.failed ? #ffb4c3 : #c7cdda;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    max-width: 155px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if root.hovered-title != "" || root.selected-title != "": Text {
+                        text: root.hovered-title != "" ? root.hovered-title : root.selected-title;
+                        color: #ddd4df;
+                        wrap: word-wrap;
+                        overflow: elide;
+                        min-height: 18px;
+                        max-height: 34px;
+                        horizontal-alignment: center;
+                    }
+                    if root.can-remove: Button {text: "Удалить из очереди"; clicked => {root.manage(2);} }
+                    if root.selected-details != "" && root.prompt == "": HorizontalLayout {
+                        if root.can-format: Button {text:"Авто"; clicked => {root.manage(3);} }
+                        if root.can-format: Button {text:"MKV"; clicked => {root.manage(4);} }
+                        padding: 6px;
+                        spacing: 6px;
+                        if root.can-retry: Button { text: "Повторить"; clicked => { root.retry(); } }
+                        if root.can-change-folder: Button { text: "Другая папка"; clicked => { root.change-folder(); } }
+                        if root.can-skip: Button { text: "Пропустить"; clicked => { root.skip(); } }
+                        Button { text: "Подробности"; clicked => { details.show(); } }
+                    }
+                    if root.prompt != "": VerticalLayout {
+                        padding: 7px;
+                        spacing: 5px;
+                        Text { text: root.prompt; color: #f2e9ed; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if root.can-download-video: Button { text: "Только этот ролик"; clicked => { root.playlist-choice(0); } }
+                            if !root.no-list: Button { text: root.local-prompt ? "Продолжить" : "Скачать плейлист"; clicked => { root.playlist-choice(1); } }
+                            Button { text: "Пропустить"; clicked => { root.playlist-choice(2); } }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-height: 32px;
+                    accessible-role: progress-indicator;
+                    accessible-label: "Прогресс очереди";
+                    accessible-value: round(root.progress * 100) + "%";
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        height: 5px;
+                        border-radius: 3px;
+                        background: #38414e;
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: root.progress * parent.width;
+                            height: parent.height;
+                            border-radius: 3px;
+                            background: #ef73a0;
+                        }
+                    }
+                }
+                if root.busy && root.prompt == "": Button {text: "Отменить задание"; clicked => {root.cancel();} }
+                Button { text: "Остановить"; enabled: root.stoppable; clicked => { root.stop(); } }
+                Button { text: "Папка"; clicked => { root.open-folder(); } }
+            }
+        }
+    }
+}

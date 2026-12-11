@@ -1,0 +1,19 @@
+YouTube Audio - bundled software
+
+yt-dlp 2026.11.23 (Windows x64)
+https://github.com/yt-dlp/yt-dlp/tree/2026.11.23
+See yt-dlp-third-party.txt for components of the bundled Windows executable.
+
+FFmpeg and ffprobe 9.1 essentials, Gyan Windows build (GPL v3)
+https://www.gyan.dev/ffmpeg/builds/
+https://github.com/FFmpeg/FFmpeg/tree/n9.1
+The exact build options are available with ffmpeg -buildconf.
+See GPL-3.0.txt.
+
+Deno 2.9.8
+https://github.com/denoland/deno/tree/v2.9.8
+https://github.com/denoland/deno/blob/v2.9.8/LICENSE.md
+
+Slint 1.19.1
+https://slint.dev
+See Slint-Royalty-Free.md and the About dialog.
