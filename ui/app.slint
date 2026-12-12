@@ -483,7 +483,8 @@ export component AppWindow inherits Window {
                     width: 148px;
                     alignment: center;
                     ActionButton {
-                        max-height: 36px;
+                        min-height: 48px;
+                        max-height: 48px;
                         label: root.has-pending && root.links == ""
                             ? root.tr("↓  Продолжить", "↓  Continue")
                             : root.video-mode ? root.tr("↓  Скачать видео", "↓  Download video") : root.tr("↓  Скачать музыку", "↓  Download audio");
