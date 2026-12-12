@@ -1,0 +1,35 @@
+import { Theme } from "theme.slint";
+export component QueueItem inherits HorizontalLayout {
+    in property <int> number;
+    in property <string> title;
+    in property <string> media;
+    in property <string> status;
+    in property <bool> failed;
+
+    padding-left: 11px;
+    padding-right: 11px;
+    spacing: 9px;
+    Text {
+        text: "" + root.number;
+        width: 23px;
+        color: #aab4c4;
+        vertical-alignment: center;
+        font-size: Theme.small-size;
+    }
+    VerticalLayout {
+        spacing: 2px;
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.title; color: #f1f3f8; font-weight: 650; overflow: elide; }
+        Text { text: root.media; color: #b7c0cf; font-size: Theme.small-size; overflow: elide; }
+    }
+    Text {
+        text: root.status;
+        color: root.failed ? Theme.error : #c7cdda;
+        font-size: Theme.small-size;
+        overflow: elide;
+        max-width: 155px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}

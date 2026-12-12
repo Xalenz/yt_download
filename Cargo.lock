@@ -3057,6 +3057,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "owncast"
+version = "1.2.3"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64",
+ "dirs",
+ "rfd",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3912,6 +3929,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",
@@ -5557,23 +5575,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "owncast"
-version = "1.2.2"
-dependencies = [
- "anyhow",
- "arboard",
- "base64",
- "dirs",
- "rfd",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "tempfile",
- "url",
 ]
 
 [[package]]

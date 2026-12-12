@@ -53,14 +53,23 @@ impl Link {
     pub fn as_str(&self) -> &str {
         self.url.as_str()
     }
-    pub fn resolves_local(&self) -> bool {
+    pub fn resolves_local(&self, runner: &Runner) -> Result<bool> {
         use std::net::ToSocketAddrs;
         let Some(url::Host::Domain(host)) = self.url.host() else {
-            return false;
+            return Ok(false);
         };
-        (host, self.url.port_or_known_default().unwrap_or(443))
-            .to_socket_addrs()
-            .is_ok_and(|mut addresses| addresses.any(|addr| local_ip(addr.ip())))
+        let address = (
+            host.to_owned(),
+            self.url.port_or_known_default().unwrap_or(443),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let result = address
+                .to_socket_addrs()
+                .map(|mut addresses| addresses.any(|addr| local_ip(addr.ip())));
+            let _ = tx.send(result);
+        })?;
+        Ok(runner.wait_for(rx, Duration::from_secs(15))??)
     }
     pub fn source(&self) -> &str {
         self.url.host_str().unwrap_or_default()
@@ -230,8 +239,13 @@ pub(super) fn resource_id(extractor: Option<&str>, id: Option<&str>) -> Option<S
     Some(format!("{extractor}:{}", id.filter(|v| !v.is_empty())?))
 }
 
+pub struct Collection {
+    pub entries: Vec<PlaylistEntry>,
+    pub partial: bool,
+}
+
 pub enum Probe {
-    Collection(Vec<PlaylistEntry>),
+    Collection(Collection),
     Single {
         info: tempfile::NamedTempFile,
         identity: Option<String>,
@@ -241,10 +255,6 @@ pub enum Probe {
 // Keep the complete first item only until we know whether this is a collection.
 // A direct result is passed back to yt-dlp without extracting its page twice.
 pub fn probe(tools: &ToolPaths, link: &Link, runner: &Runner) -> Result<Probe> {
-    use std::io::Write;
-    let mut entries = Vec::new();
-    let mut collection = link.is_playlist();
-    let mut single = None;
     let mut cmd = yt_command(tools);
     cmd.args([
         "--flat-playlist",
@@ -256,8 +266,17 @@ pub fn probe(tools: &ToolPaths, link: &Link, runner: &Runner) -> Result<Probe> {
         "--",
         link.as_str(),
     ]);
+    read_probe(&mut cmd, link, runner)
+}
+
+fn read_probe(cmd: &mut std::process::Command, link: &Link, runner: &Runner) -> Result<Probe> {
+    use std::io::Write;
+    let mut entries = Vec::new();
+    let mut collection = link.is_playlist();
+    let mut partial = false;
+    let mut single = None;
     runner
-        .stream(&mut cmd, Duration::from_secs(120), |line| {
+        .stream(cmd, Duration::from_secs(120), |line| {
             if line == "collection" {
                 collection = true;
                 return Ok(());
@@ -271,6 +290,8 @@ pub fn probe(tools: &ToolPaths, link: &Link, runner: &Runner) -> Result<Probe> {
             }
             if let Some(item) = entry.resolve(link) {
                 entries.push(item)
+            } else if collection {
+                partial = true;
             }
             Ok(())
         })
@@ -280,6 +301,7 @@ pub fn probe(tools: &ToolPaths, link: &Link, runner: &Runner) -> Result<Probe> {
                 && !runner.cancelled()
                 && e.is::<tools::ProcessFailure>()
             {
+                partial = true;
                 Ok(())
             } else {
                 Err(e)
@@ -289,7 +311,7 @@ pub fn probe(tools: &ToolPaths, link: &Link, runner: &Runner) -> Result<Probe> {
         if entries.is_empty() {
             bail!("Плейлист пуст или недоступен")
         }
-        return Ok(Probe::Collection(entries));
+        return Ok(Probe::Collection(Collection { entries, partial }));
     }
     let (json, identity) = single.context("Материал недоступен")?;
     let mut info = tempfile::Builder::new().suffix(".info.json").tempfile()?;
@@ -299,6 +321,31 @@ pub fn probe(tools: &ToolPaths, link: &Link, runner: &Runner) -> Result<Probe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires Python from test-local.py"]
+    fn incomplete_playlist() -> Result<()> {
+        let page = Link::parse("https://example.org/album").unwrap();
+        let runner = Runner::default();
+        for code in [0, 1] {
+            let mut cmd = std::process::Command::new("python");
+            cmd.args([
+                "-c",
+                &format!(
+                    r#"print('collection'); print('{{"id":"1","playlist_index":1}}'); exit({code})"#
+                ),
+            ]);
+            let Probe::Collection(list) = read_probe(&mut cmd, &page, &runner)? else {
+                bail!("expected a playlist")
+            };
+            assert_eq!(list.entries.len(), 1);
+            assert_eq!(list.partial, code != 0);
+        }
+        let mut empty = std::process::Command::new("python");
+        empty.args(["-c", "print('collection'); exit(1)"]);
+        assert!(read_probe(&mut empty, &page, &runner).is_err());
+        Ok(())
+    }
+
     #[test]
     fn urls_and_playlist_entries() {
         for url in [

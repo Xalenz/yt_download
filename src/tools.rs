@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -141,6 +141,7 @@ pub enum Problem {
     InvalidMedia,
     Timeout,
     Cancelled,
+    StopUnconfirmed,
 }
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -153,6 +154,7 @@ impl std::fmt::Display for Problem {
             Self::Container => "Контейнер несовместим с потоками",
             Self::InvalidMedia => "Некорректный результат загрузки",
             Self::Timeout => "Превышено время ожидания инструмента",
+            Self::StopUnconfirmed => "Не подтверждена остановка всех процессов",
             Self::Cancelled => "Отменено",
         })
     }
@@ -316,29 +318,69 @@ impl Runner {
                 }
             }
         })();
-        if result.is_err() && child.try_wait()?.is_none() {
-            #[cfg(windows)]
-            let tree = env::var_os("SystemRoot")
-                .and_then(|root| {
-                    command(&PathBuf::from(root).join("System32/taskkill.exe"))
-                        .args(["/T", "/F", "/PID", &child.id().to_string()])
-                        .output()
-                        .ok()
-                })
-                .is_some_and(|out| out.status.success());
-            if child.try_wait()?.is_none() {
-                child.kill().context("Не удалось остановить процесс")?;
-            }
-            child
-                .wait()
-                .context("Не удалось дождаться остановки процесса")?;
-            #[cfg(windows)]
-            if !tree {
-                return result.context("Не подтверждена остановка дочерних процессов");
-            }
+        if result.is_err() {
+            stop_process(&mut child).context(Problem::StopUnconfirmed)?;
         }
         result
     }
+
+    pub fn wait_for<T>(&self, rx: mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
+        let start = Instant::now();
+        loop {
+            self.check()?;
+            let remaining = timeout
+                .checked_sub(start.elapsed())
+                .context(Problem::Timeout)?;
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(value) => return Ok(value),
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!(Problem::Process),
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
+}
+
+fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> io::Result<bool> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if start.elapsed() >= timeout {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stop_process(child: &mut std::process::Child) -> Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let tree_stopped = env::var_os("SystemRoot").is_some_and(|root| {
+        let Ok(mut taskkill) = command(&PathBuf::from(root).join("System32/taskkill.exe"))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        wait_for_exit(&mut taskkill, Duration::from_secs(5)).unwrap_or_else(|_| {
+            let _ = taskkill.kill();
+            false
+        })
+    });
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+        wait_for_exit(child, Duration::from_secs(2))?;
+    }
+    #[cfg(windows)]
+    if !tree_stopped {
+        bail!(Problem::StopUnconfirmed)
+    }
+    Ok(())
 }
 #[cfg(test)]
 pub fn capture(command: &mut Command) -> Result<String> {
@@ -429,6 +471,32 @@ mod tests {
             Some(Problem::Timeout)
         ));
     }
+    #[test]
+    fn waiting_can_time_out_or_be_cancelled() {
+        let (_tx, rx) = mpsc::channel::<()>();
+        let runner = Runner::default();
+        assert!(matches!(
+            runner
+                .wait_for(rx, Duration::from_millis(10))
+                .unwrap_err()
+                .downcast_ref::<Problem>(),
+            Some(Problem::Timeout)
+        ));
+        let (_tx, rx) = mpsc::channel::<()>();
+        let signal = runner.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            signal.cancel();
+        });
+        assert!(matches!(
+            runner
+                .wait_for(rx, Duration::from_secs(2))
+                .unwrap_err()
+                .downcast_ref::<Problem>(),
+            Some(Problem::Cancelled)
+        ));
+    }
+
     #[test]
     fn cancel_running_process() {
         if std::env::var_os("YT_TEST_SLEEP").is_some() {

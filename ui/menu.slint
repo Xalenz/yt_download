@@ -1,0 +1,119 @@
+import { Theme } from "theme.slint";
+import { Button, LineEdit } from "std-widgets.slint";
+import { FormLabel, MenuPanel, MenuCommand } from "components.slint";
+
+export component AppMenu inherits Rectangle {
+    in property <bool> english;
+    in property <bool> can-update;
+    in property <string> audio-folder;
+    in property <string> video-folder;
+    callback language-changed(bool);
+    callback choose-folder(bool);
+    callback update(bool);
+    callback about-app();
+    pure function tr(ru: string, en: string) -> string { return root.english ? en : ru; }
+    height: 32px;
+    background: Theme.menu-bar;
+    HorizontalLayout {
+        alignment: LayoutAlignment.start;
+        padding: 3px;
+        settings := MenuCommand {
+            width: 96px;
+            label: root.tr("Настройки", "Settings");
+            clicked => { preferences.show(); }
+        }
+        tools := MenuCommand {
+            width: 118px;
+            label: root.tr("Инструменты", "Tools");
+            clicked => { tools-menu.show(); }
+        }
+        MenuCommand {
+            width: 128px;
+            label: root.tr("О программе", "About OwnCast");
+            clicked => { root.about-app(); }
+        }
+    }
+
+    preferences := PopupWindow {
+        x: settings.x; y: root.height; width: 224px; height: 69px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 5px;
+                spacing: 3px;
+                MenuCommand {
+                    label: root.tr("Язык", "Language");
+                    Text {
+                        text: root.english ? "English   ›" : "Русский   ›";
+                        color: #aaa;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        width: parent.width - 12px;
+                    }
+                    clicked => { preferences.close(); languages.show(); }
+                }
+                Rectangle { height: 1px; background: Theme.divider; }
+                MenuCommand {
+                    label: root.tr("Папки загрузки…", "Download folders…");
+                    clicked => { preferences.close(); folders.show(); }
+                }
+            }
+        }
+    }
+
+    languages := PopupWindow {
+        x: settings.x; y: root.height; width: 224px; height: 62px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 5px;
+                MenuCommand { label: "Русский"; selected: !root.english; clicked => { languages.close(); root.language-changed(false); } }
+                MenuCommand { label: "English"; selected: root.english; clicked => { languages.close(); root.language-changed(true); } }
+            }
+        }
+    }
+
+    folders := PopupWindow {
+        x: settings.x; y: root.height; width: 500px; height: Theme.download-width;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: Theme.padding;
+                spacing: 8px;
+                for video in [false, true]: VerticalLayout {
+                    spacing: 4px;
+                    FormLabel { text: video ? root.tr("Папка для видео", "Video folder") : root.tr("Папка для музыки", "Audio folder"); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { text: video ? root.video-folder : root.audio-folder; read-only: true; horizontal-stretch: 1; }
+                        Button {
+                            text: root.tr("Изменить…", "Change…");
+                            clicked => { root.choose-folder(video); folders.close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tools-menu := PopupWindow {
+        x: tools.x; y: root.height; width: 300px; height: 63px;
+        close-policy: close-on-click-outside;
+        MenuPanel {
+            VerticalLayout {
+                padding: 5px;
+                MenuCommand {
+                    label: root.tr("Проверить и обновить yt-dlp", "Check for updates and update yt-dlp");
+                    enabled: root.can-update;
+                    clicked => { root.update(false); tools-menu.close(); }
+                }
+                Rectangle { height: 1px; background: Theme.divider; }
+                MenuCommand {
+                    label: root.tr("Восстановить yt-dlp", "Restore yt-dlp");
+                    enabled: root.can-update;
+                    clicked => { root.update(true); tools-menu.close(); }
+                }
+            }
+        }
+    }
+}

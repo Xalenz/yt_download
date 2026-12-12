@@ -1,0 +1,15 @@
+import { AboutSlint, Button } from "std-widgets.slint";
+import { FormLabel, MenuPanel } from "components.slint";
+
+export component AboutPanel inherits MenuPanel {
+    in property <string> version;
+    in property <string> close-label;
+    callback dismiss();
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        FormLabel { text: "OwnCast " + root.version; font-size: 19px; horizontal-alignment: center; }
+        AboutSlint { height: 112px; }
+        Button { text: root.close-label; clicked => { root.dismiss(); } }
+    }
+}

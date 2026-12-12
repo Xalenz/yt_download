@@ -59,6 +59,9 @@ impl Failure {
                 Problem::Container => ("Контейнер несовместим с потоками", Action::ChangeFormat),
                 Problem::InvalidMedia => ("Получен некорректный файл", Action::Retry),
                 Problem::Timeout => ("Истекло время ожидания", Action::Retry),
+                Problem::StopUnconfirmed => {
+                    ("Не подтверждена остановка всех процессов", Action::Retry)
+                }
                 Problem::Cancelled => ("Отменено", Action::Skip),
             }
         } else if error.chain().any(|cause| {

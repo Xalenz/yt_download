@@ -1,0 +1,73 @@
+import { Theme } from "theme.slint";
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> navigation;
+    in property <bool> menu-item;
+    in property <bool> selected;
+    callback clicked();
+    min-height: 36px;
+    border-radius: Theme.radius;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: #ffe4ef;
+    background: navigation
+        ? (selected ? #ffffff38 : hit.has-hover ? #ffffff20 : transparent)
+        : (!enabled ? Theme.accent-disabled : hit.pressed ? Theme.accent-pressed : hit.has-hover ? Theme.accent-hover : Theme.accent);
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: focus;
+
+    Text {
+        x: root.navigation ? 12px : 0px;
+        width: root.width - self.x;
+        height: root.height;
+        text: root.label;
+        color: root.menu-item ? (root.enabled ? #d6d6d6 : #888) : root.navigation ? #fff7fb : root.enabled ? #23121b : #e6bed0;
+        font-weight: root.menu-item ? 400 : 650;
+        horizontal-alignment: root.navigation ? left : center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+export component FormLabel inherits Text {
+    color: Theme.text;
+    font-weight: 650;
+}
+
+export component MenuCommand inherits ActionButton {
+    menu-item: true;
+    navigation: true;
+    max-height: Theme.menu-item-height;
+    min-height: Theme.menu-item-height;
+    border-radius: 3px;
+}
+
+export component MenuPanel inherits Rectangle {
+    background: Theme.menu;
+    border-color: Theme.divider;
+    border-width: 1px;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: #0007;
+    drop-shadow-offset-y: 3px;
+}

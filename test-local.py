@@ -24,6 +24,10 @@ def main():
                 ffmpeg, "-loglevel", "error", "-i", Path(folder) / "test.mp4", *streams,
                 Path(folder) / output,
             ], check=True)
+        subprocess.run([
+            ffmpeg, "-loglevel", "error", "-f", "lavfi", "-i", "color=blue:s=320x240",
+            "-frames:v", "1", "-update", "1", Path(folder) / "cover.jpg",
+        ], check=True)
         (Path(folder) / "broken.jpg").write_bytes(b"not a jpeg")
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
@@ -32,7 +36,7 @@ def main():
                 env = dict(os.environ, NO_PROXY="127.0.0.1,localhost,::1", LOCAL_MEDIA_TEST_URL=f"http://127.0.0.1:{server.server_port}")
                 return subprocess.run([
                     "cargo", "test", "--release", "--locked", "--offline", "--",
-                    "--include-ignored", "--skip", "downloads_audio_and_video_to_separate_folders",
+                    "--test-threads=1", "--include-ignored", "--skip", "downloads_audio_and_video_to_separate_folders",
                 ], cwd=project, env=env).returncode
             finally:
                 server.shutdown()

@@ -2,6 +2,8 @@
 const LABELS: &[(&str, &str)] = &[
     ("Несовместимый контейнер", "Incompatible container"),
     ("До", "Up to"),
+    ("Папка загрузки изменена", "Download folder changed"),
+    ("Папка не изменена", "Folder unchanged"),
     ("Готово к работе", "Ready"),
     ("Завершено с ошибками", "Finished with errors"),
     ("Очередь завершена", "Queue finished"),
@@ -35,6 +37,16 @@ const LABELS: &[(&str, &str)] = &[
     ("Проверка и обновление…", "Checking for updates…"),
     ("Скачивание потока", "Downloading stream"),
     ("Обработка обложки и тегов", "Processing artwork and tags"),
+    ("Неполный плейлист", "Partial playlist"),
+    ("доступно", "available"),
+    (
+        "Не подтверждена остановка всех процессов",
+        "Could not confirm all processes stopped",
+    ),
+    (
+        "Не удалось открыть выбор папки",
+        "Could not open folder picker",
+    ),
     ("Найден плейлист", "Playlist found"),
     ("элементов", "items"),
     (

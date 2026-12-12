@@ -141,6 +141,26 @@ mod tests {
         assert!(Settings::load(dir.path()).1.is_some());
     }
     #[test]
+    fn folders_survive_restart() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        for (video, name) in [(false, "Музыка"), (true, "Видео")] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder)?;
+            settings.set_folder(video, folder);
+        }
+        crate::tools::write_json(&path, &settings)?;
+        let (loaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        for video in [false, true] {
+            assert_eq!(loaded.folder(video), settings.folder(video));
+            assert!(!loaded.valid_folder(video, settings.folder(!video)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn old_settings() {
         let s: Settings =
             serde_json::from_str(r#"{"folder":"D:\\Music","video_quality":"P720"}"#).unwrap();

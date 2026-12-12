@@ -11,7 +11,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 mod links;
 use links::resource_id;
-pub use links::{Link, PlaylistEntry, Probe, probe};
+pub use links::{Collection, Link, PlaylistEntry, Probe, probe};
 
 use crate::tools::{self, Problem, Runner, ToolPaths, command};
 
@@ -177,6 +177,8 @@ struct Metadata {
     extractor_key: Option<String>,
     height: Option<u32>,
     thumbnail: Option<String>,
+    #[serde(default)]
+    thumbnails: Option<Vec<serde_json::Value>>,
     artist: Option<String>,
     creator: Option<String>,
     uploader: Option<String>,
@@ -246,7 +248,6 @@ fn download_command(
     format: MediaFormat,
     work: &Path,
     info: Option<&Path>,
-    thumbnail: bool,
 ) -> std::process::Command {
     let mut child = yt_command(tools);
     configure(&mut child, format);
@@ -264,9 +265,7 @@ fn download_command(
     child.args([
         "--no-simulate",
         "--embed-metadata",
-        if thumbnail {"--write-thumbnail"} else {"--no-write-thumbnail"},
-        "--output",
-        "thumbnail:art.%(ext)s",
+        "--no-write-thumbnail",
         "--progress",
         "--newline",
         "--no-colors",
@@ -277,7 +276,7 @@ fn download_command(
         "--print",
         "before_dl:parts:%(requested_formats.:.format_id)j",
         "--print",
-        "before_dl:info:%(.{artist,creator,uploader,channel,track,title,duration,id,extractor_key,height,thumbnail})j",
+        "before_dl:info:%(.{artist,creator,uploader,channel,track,title,duration,id,extractor_key,height,thumbnail,thumbnails})j",
         "--print",
         "after_move:file:%(filepath)j",
     ]);
@@ -335,24 +334,8 @@ pub fn download(
         }
         Ok(())
     };
-    let mut cmd = download_command(tools, link, format, work.path(), info, true);
-    let timeout = Duration::from_secs(600);
-    let mut art_error = None;
-    if let Err(error) = runner.stream(&mut cmd, timeout, &mut on_line) {
-        // Some extractors treat a failed thumbnail request as fatal.
-        if !error.is::<tools::ProcessFailure>()
-            || !error
-                .to_string()
-                .to_ascii_lowercase()
-                .lines()
-                .any(|line| line.contains("error:") && line.contains("thumbnail"))
-        {
-            return Err(error);
-        }
-        art_error = Some(format!("{error:#}"));
-        let mut retry = download_command(tools, link, format, work.path(), info, false);
-        runner.stream(&mut retry, timeout, on_line)?;
-    }
+    let mut cmd = download_command(tools, link, format, work.path(), info);
+    runner.stream(&mut cmd, Duration::from_secs(600), &mut on_line)?;
     runner.check()?;
     let path = media_path.context("Загрузчик не сообщил имя готового файла")?;
     let (media_path, extension) =
@@ -372,6 +355,16 @@ pub fn download(
         metadata.extractor_key.as_deref().unwrap_or("media"),
         metadata.id.as_deref().unwrap_or("item")
     );
+    let artwork = metadata
+        .thumbnail
+        .as_deref()
+        .or_else(|| metadata.thumbnails.as_ref()?.last()?["url"].as_str())
+        .map(|url| {
+            serde_json::json!({
+                "id": "art", "title": "art", "url": url, "thumbnail": url,
+                "thumbnails": metadata.thumbnails.as_deref().unwrap_or_default(),
+            })
+        });
     let artist = nonempty(metadata.artist)
         .or_else(|| nonempty(metadata.creator))
         .or_else(|| nonempty(metadata.uploader))
@@ -392,47 +385,69 @@ pub fn download(
         _ => identity,
     };
     let save = |ready: &Path| save_media(ready, output, &name, saved_extension, &suffix, runner);
-    let without_art = |details: Option<String>| {
-        Ok(match (save(&media_path)?, details) {
-            (Download::Saved(path), Some(reason)) if !format.is_video() => {
-                Download::WithoutCover(path, reason)
-            }
-            (other, _) => other,
-        })
-    };
-    if art_error.is_some() {
-        return without_art(art_error);
-    }
-    let Some(thumbnail) = fs::read_dir(work.path())?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.file_stem() == Some(OsStr::new("art")) && p.is_file())
-    else {
-        return without_art(
-            metadata
-                .thumbnail
-                .map(|_| "yt-dlp не удалось получить обложку".into()),
-        );
+    let Some(artwork) = artwork else {
+        return save(&media_path);
     };
     if !format.is_video() {
         progress(Progress::Processing);
     }
-    let processed = process_art(
-        tools,
-        &media_path,
-        &thumbnail,
-        (&artist, &title),
-        runner,
-        format.is_video(),
-        &mut progress,
-    );
+    let processed = fetch_art(tools, work.path(), &artwork, runner).and_then(|thumbnail| {
+        process_art(
+            tools,
+            &media_path,
+            &thumbnail,
+            (&artist, &title),
+            runner,
+            format.is_video(),
+            &mut progress,
+        )
+    });
     match processed {
         Ok(path) => save(&path),
         Err(error) => {
+            if matches!(
+                error.downcast_ref::<Problem>(),
+                Some(Problem::StopUnconfirmed)
+            ) {
+                return Err(error);
+            }
             runner.check()?;
-            without_art(Some(format!("{error:#}")))
+            match save(&media_path)? {
+                Download::Saved(path) if !format.is_video() => {
+                    Ok(Download::WithoutCover(path, format!("{error:#}")))
+                }
+                other => Ok(other),
+            }
         }
     }
+}
+
+// Only the optional image is requested. Never extract the page or download the track again.
+fn fetch_art(
+    tools: &ToolPaths,
+    work: &Path,
+    artwork: &serde_json::Value,
+    runner: &Runner,
+) -> Result<PathBuf> {
+    let info = work.join("cover.info.json");
+    fs::write(&info, serde_json::to_vec(artwork)?)?;
+    let mut cmd = yt_command(tools);
+    cmd.arg("--paths")
+        .arg(work)
+        .args([
+            "--skip-download",
+            "--write-thumbnail",
+            "--output",
+            "thumbnail:art.%(ext)s",
+            "--load-info-json",
+        ])
+        .arg(info);
+    runner.stream(&mut cmd, Duration::from_secs(45), |_| Ok(()))?;
+    fs::read_dir(work)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.file_stem() == Some(OsStr::new("art")) && p.is_file())
+        .context("yt-dlp не удалось получить обложку")
 }
 
 fn stream_progress(parts: &[String], current: &str, fraction: f32) -> f32 {
@@ -485,7 +500,13 @@ fn validate_result(
             .arg(&path);
         let data = runner
             .capture(&mut probe, Duration::from_secs(30))
-            .context(Problem::InvalidMedia)?;
+            .map_err(|e| {
+                if e.is::<Problem>() {
+                    e
+                } else {
+                    e.context(Problem::InvalidMedia)
+                }
+            })?;
         let json: serde_json::Value = serde_json::from_str(&data)?;
         let streams = json["streams"].as_array().context(Problem::InvalidMedia)?;
         let video = streams
@@ -1027,6 +1048,28 @@ mod tests {
             bail!("expected warning")
         };
         assert!(path.metadata()?.len() > 0 && !details.is_empty());
+        for filename in ["missing.jpg", "cover.jpg"] {
+            record["thumbnail"] = serde_json::json!(format!("{base}/{filename}"));
+            fs::write(&info, serde_json::to_vec(&record)?)?;
+            let mut preview = false;
+            let result = download(
+                &tools,
+                &link,
+                audio,
+                &folder.path().join(filename),
+                &runner,
+                Some(&info),
+                |event| preview |= matches!(event, Progress::Cover(_)),
+            )?;
+            if filename == "cover.jpg" {
+                if let Download::WithoutCover(_, details) = &result {
+                    bail!("valid cover failed: {details}");
+                }
+                assert!(preview && matches!(result, Download::Saved(_)));
+            } else {
+                assert!(!preview && matches!(result, Download::WithoutCover(_, _)));
+            }
+        }
         Ok(())
     }
 

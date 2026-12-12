@@ -10,6 +10,13 @@ use std::{
 
 use anyhow::{Result, ensure};
 
+use slint::winit_030::{
+    EventResult, WinitWindowAccessor,
+    winit::{
+        event::WindowEvent,
+        keyboard::{KeyCode, ModifiersState, PhysicalKey},
+    },
+};
 use slint::{CloseRequestResponse, ComponentHandle, Image, Model, Timer, VecModel};
 
 use crate::{
@@ -26,7 +33,7 @@ use crate::{
 
 enum Event {
     Progress(usize, Progress),
-    Playlist(usize, Result<Vec<PlaylistEntry>>),
+    Playlist(usize, Result<media::Collection>),
     Track(usize, Result<Download>),
     Local(usize),
     Checked(Result<String>),
@@ -90,6 +97,7 @@ pub fn run() -> Result<()> {
         checking: false,
     }));
     bind(&ui, &state);
+    bind_shortcuts(&ui);
 
     let weak = ui.as_weak();
     ui.on_poll(move || {
@@ -101,6 +109,45 @@ pub fn run() -> Result<()> {
     });
     ui.run()?;
     Ok(())
+}
+
+// Windows reports layout-dependent text for Ctrl shortcuts. Use the physical
+// keys, but leave editing, selection and clipboard handling to the focused editor.
+fn edit_shortcut(key: PhysicalKey) -> Option<&'static str> {
+    match key {
+        PhysicalKey::Code(KeyCode::KeyV) => Some("v"),
+        PhysicalKey::Code(KeyCode::KeyC) => Some("c"),
+        PhysicalKey::Code(KeyCode::KeyX) => Some("x"),
+        PhysicalKey::Code(KeyCode::KeyA) => Some("a"),
+        PhysicalKey::Code(KeyCode::KeyZ) => Some("z"),
+        PhysicalKey::Code(KeyCode::KeyY) => Some("y"),
+        _ => None,
+    }
+}
+
+fn bind_shortcuts(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    let mut modifiers = ModifiersState::empty();
+    ui.window().on_winit_window_event(move |_, event| {
+        match event {
+            WindowEvent::ModifiersChanged(value) => modifiers = value.state(),
+            WindowEvent::Focused(false) => modifiers = ModifiersState::empty(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() && modifiers == ModifiersState::CONTROL => {
+                if let Some(key) = edit_shortcut(event.physical_key)
+                    && let Some(ui) = weak.upgrade()
+                    && ui.invoke_edit_links(key.into())
+                {
+                    return EventResult::PreventDefault;
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
 }
 
 fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
@@ -166,17 +213,41 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
     let choose = move |video: bool, retry: Option<usize>, initial: PathBuf| {
         let controller = controller.clone();
         let weak = weak.clone();
-        let _ = slint::spawn_local(async move {
-            let result = rfd::AsyncFileDialog::new()
-                .set_directory(initial)
-                .pick_folder()
-                .await;
-            if let (Some(folder), Some(ui)) = (result, weak.upgrade()) {
+        let Some(ui) = weak.upgrade() else { return };
+        let open = slint::spawn_local(async move {
+            let Some(parent) = weak.upgrade() else { return };
+            let Some(mut dialog) = parent
+                .window()
+                .with_winit_window(|window| rfd::AsyncFileDialog::new().set_parent(window))
+            else {
+                parent.set_summary("Не удалось открыть выбор папки".into());
+                return;
+            };
+            if let Some(dir) = initial.ancestors().find(|p| p.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            drop(parent);
+            let result = dialog.pick_folder().await;
+            if let Some(ui) = weak.upgrade() {
+                let Some(folder) = result else {
+                    if !ui.get_busy() {
+                        ui.set_summary("Папка не изменена".into());
+                    }
+                    return;
+                };
                 let mut controller = controller.borrow_mut();
                 let path = folder.path().to_owned();
                 if !controller.settings.valid_folder(video, &path) {
                     ui.set_summary("Выберите отдельную папку для этого режима".into());
                     return;
+                }
+                if !ui.get_busy() && retry.is_none() {
+                    let status = if path == controller.settings.folder(video) {
+                        "Папка не изменена"
+                    } else {
+                        "Папка загрузки изменена"
+                    };
+                    ui.set_summary(status.into());
                 }
                 controller.settings.set_folder(video, path.clone());
                 controller.settings.show_folders(&ui);
@@ -186,6 +257,9 @@ fn bind(ui: &AppWindow, state: &Rc<RefCell<Controller>>) {
                 }
             }
         });
+        if open.is_err() {
+            ui.set_summary("Не удалось открыть выбор папки".into());
+        }
     };
     let pick = choose.clone();
     let controller = state.clone();
@@ -530,6 +604,7 @@ impl Controller {
         self.queue.active = None;
         self.queue.pending.push_front(id);
         self.row(id, None, "В очереди", false);
+        ui.set_partial_list(false);
         ui.set_prompt("".into());
         ui.set_local_prompt(false);
         self.local_prompt = false;
@@ -549,6 +624,7 @@ impl Controller {
         let Some((id, entries)) = self.playlist.take() else {
             return;
         };
+        ui.set_partial_list(false);
         ui.set_prompt("".into());
         self.queue.active = None;
         ui.set_local_prompt(false);
@@ -558,6 +634,10 @@ impl Controller {
             return;
         }
         match choice {
+            3 => {
+                self.requeue(ui, id);
+                return;
+            }
             0 => {
                 if let Some(link) = self.queue.jobs[id].link.single_video() {
                     let key = (link.key(), self.queue.jobs[id].options.clone());
@@ -606,7 +686,7 @@ impl Controller {
     }
 
     fn failed(&mut self, ui: &AppWindow, id: usize, error: anyhow::Error) {
-        if self.runner.cancelled() {
+        if matches!(error.downcast_ref::<Problem>(), Some(Problem::Cancelled)) {
             self.row(id, None, "Отменено", false);
             self.complete(ui, Outcome::Cancelled);
             return;
@@ -878,18 +958,31 @@ impl Controller {
                     }
                 }
             },
-            Event::Playlist(id, Ok(entries)) if self.queue.active == Some(id) => {
-                if self.queue.stopping {
+            Event::Playlist(id, Ok(media::Collection { entries, partial }))
+                if self.queue.active == Some(id) =>
+            {
+                if self.runner.cancelled() {
+                    self.failed(ui, id, Problem::Cancelled.into());
+                } else if self.queue.stopping {
                     self.requeue(ui, id);
                 } else {
                     ui.set_no_list(false);
                     ui.set_can_download_video(self.queue.jobs[id].link.single_video().is_some());
-                    ui.set_prompt(format!("Найден плейлист · элементов: {}", entries.len()).into());
+                    ui.set_partial_list(partial);
+                    let label = if partial {
+                        "Неполный плейлист · доступно"
+                    } else {
+                        "Найден плейлист · элементов"
+                    };
+                    ui.set_prompt(format!("{label}: {}", entries.len()).into());
                     self.playlist = Some((id, entries));
                 }
             }
-            Event::Playlist(id, Err(_))
-                if self.queue.active == Some(id)
+            Event::Playlist(id, Err(ref err))
+                if !matches!(
+                    err.downcast_ref::<Problem>(),
+                    Some(Problem::StopUnconfirmed)
+                ) && self.queue.active == Some(id)
                     && !self.runner.cancelled()
                     && !self.queue.stopping
                     && self.queue.jobs[id].link.single_video().is_some() =>
@@ -966,8 +1059,9 @@ fn run_job(
     runner: &Runner,
     sender: &Sender<Event>,
 ) -> Result<Event> {
+    runner.check()?;
     let (link, options) = (&job.link, &job.options);
-    if !job.confirmed && (link.local() || link.resolves_local()) {
+    if !job.confirmed && (link.local() || link.resolves_local(runner)?) {
         return Ok(Event::Local(id));
     }
     runner.check()?;
@@ -1040,7 +1134,9 @@ fn run_job(
             let _ = sender.send(Event::Progress(id, progress));
         },
     );
-    if let Ok(Download::Saved(path) | Download::Existing(path)) = &result {
+    if let Ok(Download::Saved(path) | Download::Existing(path) | Download::WithoutCover(path, _)) =
+        &result
+    {
         if stable {
             history.remember(&key, path)
         }
@@ -1071,13 +1167,16 @@ mod tests {
     #[test]
     fn layout_at_windows_scales() -> Result<()> {
         use slint::platform::{
-            Clipboard, Key, Platform, WindowAdapter, WindowEvent,
+            Clipboard, Platform, WindowAdapter, WindowEvent,
             software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
         };
-        struct Backend(Rc<MinimalSoftwareWindow>);
+        struct Backend(Rc<MinimalSoftwareWindow>, RefCell<String>);
         impl Platform for Backend {
             fn clipboard_text(&self, _: Clipboard) -> Option<String> {
-                Some("https://example.org/".into())
+                Some(self.1.borrow().clone())
+            }
+            fn set_clipboard_text(&self, text: &str, _: Clipboard) {
+                self.1.replace(text.to_owned());
             }
 
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
@@ -1085,9 +1184,12 @@ mod tests {
             }
         }
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(Backend(window.clone())))?;
+        slint::platform::set_platform(Box::new(Backend(window.clone(), RefCell::default())))?;
         let ui = AppWindow::new()?;
         ui.show()?;
+        let theme = ui.global::<crate::ui::Theme>();
+        let min = (theme.get_min_width(), theme.get_min_height());
+        let default = (theme.get_window_width(), theme.get_window_height());
         ui.set_can_check(true);
         ui.set_video_mode(true);
         ui.set_format_index(2);
@@ -1128,10 +1230,12 @@ mod tests {
         ui.set_selected_row(0);
         for english in [false, true] {
             ui.set_english(english);
-            for state in ["video", "busy", "format", "restore", "playlist", "audio"] {
+            for state in [
+                "video", "busy", "format", "restore", "playlist", "partial", "audio",
+            ] {
                 let error = matches!(state, "format" | "restore");
                 ui.set_video_mode(state != "audio");
-                ui.set_busy(matches!(state, "busy" | "playlist"));
+                ui.set_busy(matches!(state, "busy" | "playlist" | "partial"));
                 ui.set_summary(
                     if error {
                         "Завершено с ошибками"
@@ -1150,9 +1254,12 @@ mod tests {
                 ui.set_can_format(state == "format");
                 ui.set_can_retry(state == "restore");
                 ui.set_can_restore(state == "restore");
-                ui.set_can_download_video(state == "playlist");
+                ui.set_partial_list(state == "partial");
+                ui.set_can_download_video(matches!(state, "playlist" | "partial"));
                 ui.set_prompt(
-                    if state == "playlist" {
+                    if state == "partial" {
+                        "Неполный плейлист · доступно: 37"
+                    } else if state == "playlist" {
                         "Найден плейлист · элементов 1200"
                     } else {
                         ""
@@ -1161,20 +1268,19 @@ mod tests {
                 );
                 for scale_factor in [1., 1.25, 1.5, 2.] {
                     window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
-                    for (w, h) in [(720., 460.), (860., 520.)] {
+                    for (w, h) in [min, default] {
                         window.set_size(slint::LogicalSize::new(w, h));
                         let pixels = window.take_snapshot()?;
-                        let height = ui.get_queue_viewport_height();
-                        let rows = ((height - if error { 38. } else { 0. }) / 42.).floor() as i32;
-                        let expected = if w == 720. { 3..=3 } else { 4..=5 };
+                        let rows = ui.get_visible_rows();
+                        let expected = if (w, h) == min { 3..=3 } else { 4..=5 };
                         assert!(
                             expected.contains(&rows),
-                            "{state}, english={english}, {w}x{h} @ {scale_factor}: {rows} rows in {height}px"
+                            "{state}, english={english}, {w}x{h} @ {scale_factor}: {rows} rows"
                         );
                         assert_eq!(pixels.width(), (w * scale_factor) as u32);
                         assert_eq!(pixels.height(), (h * scale_factor) as u32);
                         if (scale_factor == 1.
-                            || (scale_factor == 2. && state == "playlist" && w == 720.))
+                            || (scale_factor == 2. && state == "playlist" && (w, h) == min))
                             && let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS")
                         {
                             std::fs::write(
@@ -1188,7 +1294,7 @@ mod tests {
             }
         }
         window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
-        window.set_size(slint::LogicalSize::new(860., 520.));
+        window.set_size(slint::LogicalSize::new(default.0, default.1));
         ui.set_english(false);
         ui.set_audio_folder(r"D:\Музыка".into());
         ui.set_video_folder(r"D:\Видео".into());
@@ -1201,18 +1307,37 @@ mod tests {
             window.dispatch_event(WindowEvent::PointerReleased { position, button });
         };
         click(230., 68.);
-        for key in ["м", "М", "v"] {
-            ui.set_links("".into());
-            window.dispatch_event(WindowEvent::KeyPressed {
-                text: Key::Control.into(),
-            });
-            window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
-            window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
-            window.dispatch_event(WindowEvent::KeyReleased {
-                text: Key::Control.into(),
-            });
-            assert_eq!(ui.get_links(), "https://example.org/", "Ctrl+{key}");
+        let edit = |code| {
+            assert!(ui.invoke_edit_links(edit_shortcut(PhysicalKey::Code(code)).unwrap().into()))
+        };
+        let link = "https://example.org/";
+        ui.set_links(link.into());
+        edit(KeyCode::KeyA);
+        edit(KeyCode::KeyX);
+        assert!(ui.get_links().is_empty());
+        edit(KeyCode::KeyV);
+        assert_eq!(ui.get_links(), link);
+        edit(KeyCode::KeyZ);
+        assert!(ui.get_links().is_empty());
+        edit(KeyCode::KeyY);
+        assert_eq!(ui.get_links(), link);
+        ui.set_links("copy".into());
+        edit(KeyCode::KeyA);
+        edit(KeyCode::KeyC);
+        ui.set_links("".into());
+        edit(KeyCode::KeyV);
+        assert_eq!(ui.get_links(), "copy");
+        ui.set_links(link.into());
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let log = picked.clone();
+        ui.on_choose_folder(move |video| log.borrow_mut().push(video));
+        for y in [84., 150.] {
+            for (x, y) in [(40., 16.), (50., 82.), (440., y)] {
+                click(x, y);
+                window.take_snapshot()?;
+            }
         }
+        assert_eq!(*picked.borrow(), [false, true]);
         if let Some(output) = std::env::var_os("YT_LAYOUT_SNAPSHOTS") {
             for (name, x, y) in [
                 ("settings", 40., 16.),
