@@ -1,39 +1,57 @@
 export global Theme {
-    out property <length> sidebar-width: 176px;
-    out property <length> row-height: 42px;
-    out property <length> expanded-height: 80px;
-    out property <length> min-width: 720px;
-    out property <length> min-height: 460px;
-    out property <length> window-width: 860px;
-    out property <length> window-height: 520px;
-    out property <length> logo-size: 44px;
-    out property <length> links-height: 110px;
-    out property <length> links-compact: 48px;
-    out property <length> links-expanded: 94px;
-    out property <length> download-width: 148px;
-    out property <length> download-height: 48px;
-    out property <length> menu-item-height: 26px;
-    out property <length> base-size: 13px;
-    out property <length> title-size: 16px;
-    out property <length> small-size: 11px;
-    out property <length> radius: 10px;
-    out property <length> padding: 12px;
-    out property <length> spacing: 6px;
+    // Размеры указаны в логических пикселях. Slint учитывает масштаб экрана.
 
-    out property <color> background: #11151b;
-    out property <color> panel: #20252d;
-    out property <color> text: #f3f6fa;
-    out property <color> secondary: #bac6d9;
-    out property <color> accent: #ef73a0;
-    out property <color> accent-hover: #f789ad;
-    out property <color> accent-pressed: #d95283;
-    out property <color> accent-disabled: #703d51;
-    out property <color> menu: #202020;
-    out property <color> divider: #363636;
-    out property <color> menu-bar: #181818;
-    out property <color> selected: #54273e;
-    out property <color> hover: #2b303a;
-    out property <color> error: #ffb4c3;
-    out property <color> sidebar-top: #64203c;
-    out property <color> sidebar-bottom: #92294f;
+    // Левая панель и очередь
+    out property <length> sidebar-width: 176px;     // Ширина левой панели с режимами «Музыка» и «Видео».
+    out property <length> row-height: 42px;         // Высота обычной строки очереди.
+    out property <length> expanded-height: 80px;    // Полная высота раскрытой строки очереди вместе с кнопками действий.
+
+    // Главное окно
+    out property <length> min-width: 720px;         // Минимальная ширина окна.
+    out property <length> min-height: 460px;        // Минимальная высота окна.
+    out property <length> window-width: 900px;      // Ширина окна при запуске по умолчанию.
+    out property <length> window-height: 520px;     // Высота окна при запуске по умолчанию.
+
+    // Логотип, поле ссылок и кнопки
+    out property <length> logo-size: 44px;          // Ширина и высота логотипа на левой панели.
+    out property <length> links-height: 90px;      // Обычная высота поля для ссылок.
+    out property <length> links-compact: 48px;      // Высота поля ссылок, когда программа ждёт ответа на вопрос в очереди.
+    out property <length> links-expanded: 80px;     // Высота поля ссылок, когда у выбранного задания раскрыты действия.
+    out property <length> download-width: 148px;    // Ширина кнопки «Скачать» или «Продолжить». Также задаёт высоту меню «Папки загрузки».
+    out property <length> download-height: 48px;    // Фиксированная высота кнопки «Скачать» или «Продолжить».
+    out property <length> menu-item-height: 26px;   // Высота одного пункта верхнего или выпадающего меню.
+
+    // Шрифты, скругления и отступы
+    out property <length> base-size: 13px;          // Размер шрифта по умолчанию.
+    out property <length> title-size: 16px;         // Размер надписи OwnCast рядом с логотипом.
+    out property <length> small-size: 11px;         // Размер мелкого текста в очереди и на левой панели.
+    out property <length> radius: 10px;             // Радиус скругления углов кнопок действий и окна «Подробности».
+    out property <length> padding: 12px;            // Внутренний отступ от краёв основных панелей и диалогов.
+    out property <length> spacing: 6px;             // Расстояние между блоками основной панели и между кнопками в очереди.
+
+    // Цвета окна и текста
+    out property <color> background: #11151b;       // Фон главного окна.
+    out property <color> panel: #20252d;            // Фон очереди, её меню, окон обновления и подробностей.
+    out property <color> text: #f3f6fa;             // Цвет подписей полей и заголовка очереди.
+    out property <color> secondary: #bac6d9;        // Цвет статистики очереди и строки состояния под ней.
+
+    // Кнопка скачивания и прогресс
+    out property <color> accent: #ef73a0;           // Фон кнопки скачивания и цвет заполненной части индикаторов прогресса.
+    out property <color> accent-hover: #f789ad;     // Фон кнопки скачивания при наведении указателя.
+    out property <color> accent-pressed: #d95283;   // Фон кнопки скачивания во время нажатия.
+    out property <color> accent-disabled: #703d51;  // Фон недоступной кнопки скачивания.
+
+    // Цвета меню
+    out property <color> menu: #202020;             // Фон выпадающих меню и окна «О программе».
+    out property <color> divider: #363636;          // Цвет рамок и разделительных линий в меню.
+    out property <color> menu-bar: #181818;         // Фон верхней строки меню.
+
+    // Цвета строк очереди
+    out property <color> selected: #54273e;         // Фон выбранной строки очереди.
+    out property <color> hover: #2b303a;            // Фон невыбранной строки очереди при наведении указателя.
+    out property <color> error: #ffb4c3;            // Цвет текста статуса задания с ошибкой.
+
+    // Градиент левой панели
+    out property <color> sidebar-top: #64203c;      // Цвет градиента у верхнего края левой панели.
+    out property <color> sidebar-bottom: #92294f;   // Цвет градиента у нижнего края левой панели.
 }
